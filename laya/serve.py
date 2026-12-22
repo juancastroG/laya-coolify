@@ -24,12 +24,18 @@ env var                    meaning                                        defaul
 ``LAYA_PORT``              bind port                                      8000
 ``LAYA_DEVICE``            torch device for every checkpoint              (auto)
 ``LAYA_PRELOAD``           build the checkpoints at startup, not lazily   1
-``LAYA_MODELS``            comma list to preload (english,multilingual,   (all)
-                           typed-decisions); empty = every checkpoint
+``LAYA_MODELS``            comma list to preload (english,multilingual,   (what
+                           typed-decisions,vega); empty = what routing    routing
+                           uses: every encoder checkpoint, or vega with   uses)
+                           LAYA_VEGA_DEFAULT=1
 ``LAYA_THREADS``           cap torch intra-op threads (CPU inference).    (torch
                            Keep <= physical cores; oversubscribing the     default)
                            logical/hyperthread count is a large regression.
 ``LAYA_AUTO_TASK``         auto-route to the typed-decisions checkpoint   0
+``LAYA_VEGA_DEFAULT``      1 sends all text to vega; 0 keeps all text     (unset)
+                           the encoders can read on them. Unset: the
+                           encoders, with vega for media, long states
+                           and the workflows its shipped heads win
 ``LAYA_DEFAULT_MODEL``     fallback checkpoint when a state carries no   (multilingual)
                            language evidence; aliases like ml work
 ``LAYA_MAX_LOADED``        checkpoints kept resident at once. Below what  2
@@ -55,7 +61,9 @@ env var                    meaning                                        defaul
                            admission slot (see below)
 ``LAYA_JEV_STRICT``        if set, serve the strict Jev wire contract: no   0
                            root `routing`, no per-answer `action` /
-                           `answer_confidence`, no `confidence` on noul
+                           `answer_confidence`, no abstention gate report
+                           (`abstention`, `abstention_threshold`,
+                           `low_confidence`), no `confidence` on noul
                            answers, and `usage` reduced to
                            `input_tokens` + `output_tokens`
 ``LAYA_TOURNAMENT_GROUP``  answer a choice with more options than this   0 (off)
@@ -74,6 +82,7 @@ deferred into the functions that need them, so ``import laya.serve`` stays cheap
 and touches no GPU -- which is what keeps the Nix ``pythonImportsCheck`` honest.
 """
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -938,7 +947,8 @@ def _resolve_log_level() -> str:
     """Log level from LAYA_LOG_LEVEL, validated. Exits with a message instead of a traceback.
 
     The accepted names are uvicorn's own ``LOG_LEVELS``, not a list restated here, so the two cannot
-    drift. uvicorn lowercases the value but does not strip it, so both a typo and a value copied out
+    drift. uvicorn never strips the value, and before 0.45 it did not lowercase it either (laya allows
+    uvicorn 0.27 and later), so a typo, an uppercase name on an older uvicorn, and a value copied out
     of a ``.env`` with padding reach ``LOG_LEVELS[...]`` and die inside ``Config.configure_logging``
     with a bare ``KeyError`` naming the value -- a traceback that reads as a uvicorn bug, from the
     one variable whose sibling in this file promises a message. A blank value is "not specified",
@@ -954,6 +964,27 @@ def _resolve_log_level() -> str:
         raise SystemExit("invalid LAYA_LOG_LEVEL %r: must be one of %s"
                          % (raw.strip(), ", ".join(sorted(LOG_LEVELS))))
     return level
+
+
+def _warn_if_open_bind(host: str) -> None:
+    """Warn once at startup when listening beyond loopback with no LAYA_API_KEY.
+
+    `_authorized` in `create_app` answers True for every request when no key is set, and the bind
+    defaults to 0.0.0.0, so a bare `laya-serve` is open to anyone who can reach the machine. The
+    default stays: the Docker image and the compose files rely on it. A blank key is "not set", the
+    reading `create_app` gives it. Only whether a key exists is read here, never its value.
+    """
+    if os.environ.get("LAYA_API_KEY", ""):
+        return
+    if host.lower() == "localhost":
+        return
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return
+    except ValueError:
+        pass  # any other name can resolve to a routable address
+    _log.warning("listening on %s (not loopback) and LAYA_API_KEY is not set; "
+                 "requests are accepted without authentication", host)
 
 
 #: Values the walk in `_state_length_lower_bound_over` will examine before giving up. This bounds the
@@ -1865,9 +1896,11 @@ def main() -> None:
                     pass  # a latency hint, never a reason to drop the connection
             super().connection_made(transport)
 
+    host = os.environ.get("LAYA_HOST", "0.0.0.0")
+    _warn_if_open_bind(host)
     uvicorn.run(
         create_app(),
-        host=os.environ.get("LAYA_HOST", "0.0.0.0"),
+        host=host,
         port=_resolve_port(),
         log_level=_resolve_log_level(),
         http=NoDelayHTTPProtocol,

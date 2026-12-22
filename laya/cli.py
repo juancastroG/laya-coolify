@@ -524,20 +524,33 @@ def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     text = " ".join(args.text).strip()
-    if args.explain and (args.predict or args.preset or args.questions):
+    # `--image`/`--audio`/`--video` each imply `--predict` (their own help says so), and `run`'s
+    # media branch always calls `router.predict`, never `route`. So the two guards below have to
+    # count them as answering modes: without that, `--explain` was accepted beside media and then
+    # silently ignored -- the media branch never reads it -- and `--min-confidence` was refused
+    # beside media even though that branch forwards `abstention_override(args)` like every other
+    # answering path.
+    answering = (args.predict or args.preset or args.questions
+                 or args.image or args.audio or args.video)
+    if args.explain and answering:
         print("laya: --explain is for routing only; omit --predict, --preset and --questions.",
               file=sys.stderr)
         return 2
     # Routing answers nothing, so there is no confidence to gate: `route` does not take the
     # threshold at all. Accepting the flag there would let `laya --min-confidence 0.9 "..."` exit 0
     # having ignored it, which is the thing this flag exists to avoid.
-    if args.min_confidence is not None and not (args.predict or args.preset or args.questions):
+    if args.min_confidence is not None and not answering:
         print("laya: --min-confidence gates answers, so it needs --predict, --preset or --questions.",
               file=sys.stderr)
         return 2
+    has_media = any(getattr(args, key, None) for key in ("image", "audio", "video"))
     if args.batch:
         if text:
             print("laya: pass either a text or --batch FILE, not both.", file=sys.stderr)
+            return 2
+        if has_media:
+            print("laya: pass either --batch FILE or one of --image, --audio, --video, not both.",
+                  file=sys.stderr)
             return 2
         try:
             lines = read_batch_lines(args.batch)
@@ -548,7 +561,7 @@ def main(argv=None):
             print("laya: no requests found in %s." % args.batch, file=sys.stderr)
             return 2
         return run_batch(lines, args)
-    if any(getattr(args, key, None) for key in ("image", "audio", "video")):
+    if has_media:
         if text:
             print("laya: pass either a text or one of --image, --audio, --video, not both.", file=sys.stderr)
             return 2

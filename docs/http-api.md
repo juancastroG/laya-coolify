@@ -35,9 +35,10 @@ Everything is environment variables, so one image serves a laptop dev run and a 
 | `LAYA_ROOT_PATH` | public URL prefix when served behind a reverse proxy | empty |
 | `LAYA_DEVICE` | torch device for every checkpoint | auto |
 | `LAYA_PRELOAD` | build the checkpoints at startup, not lazily | `1` |
-| `LAYA_MODELS` | comma list to preload (`english,multilingual,typed-decisions`); empty = all | all |
+| `LAYA_MODELS` | comma list to preload (`english,multilingual,typed-decisions`, `vega`); empty = what routing uses: every encoder checkpoint, or the vega lane with `LAYA_VEGA_DEFAULT=1` | what routing uses |
 | `LAYA_THREADS` | cap torch intra-op threads on CPU; keep it <= physical cores -- oversubscribing logical cores is a large regression | torch default |
 | `LAYA_AUTO_TASK` | auto-route to the typed-decisions checkpoint | `0` |
+| `LAYA_VEGA_DEFAULT` | where text goes. Unset: the encoders, routed by language, with vega for images, audio, video, states past the encoders' length and the three workflows whose shipped fitted heads beat the encoders. `1` sends all text to vega; `0` keeps all text the encoders can read on them, those workflows included, as in 0.5 | (unset) |
 | `LAYA_IDLE_UNLOAD_SECONDS` | unload resident checkpoints after this many idle seconds; the next request loads its checkpoint again. Zero disables unloading | `0` |
 | `LAYA_MAX_LOADED` | checkpoints kept resident at once; a cap below what routing chooses rebuilds one per switch, and `preload()` raises it to hold whatever it builds | `2` |
 | `LAYA_MAX_TOKEN_BUDGET` | server-side ceiling on the per-request `max_len` and `head_max_len` overrides; a larger value is a `422`. Unparseable or non-positive input logs a warning and falls back | `8192` |
@@ -48,7 +49,7 @@ Everything is environment variables, so one image serves a laptop dev run and a 
 | `LAYA_MAX_CONCURRENT` | requests admitted past auth at once; excess gets `503` | `16` |
 | `LAYA_BODY_READ_TIMEOUT` | seconds a request may spend delivering its body before the server answers `408` and releases the admission slot it was holding. Unparseable, non-positive or infinite input falls back | `10` |
 | `LAYA_MAX_BATCH_TOKENS` | tokens one `/v1/systemone/batch` FORWARD PASS may collate (`states` x questions x row width); a larger batch is split into several passes, not refused | `131072` |
-| `LAYA_JEV_STRICT` | serve the strict Jev wire contract: no root `routing`, no per-answer `action` / `answer_confidence`, no `confidence` on noul answers, and `usage` reduced to `input_tokens` + `output_tokens`. For clients that validate the response against the Jev contract with no extra fields | `0` |
+| `LAYA_JEV_STRICT` | serve the strict Jev wire contract: no root `routing`, no per-answer `action` / `answer_confidence`, no abstention gate report (`abstention`, `abstention_threshold`, `low_confidence`), no `confidence` on noul answers, and `usage` reduced to `input_tokens` + `output_tokens`. For clients that validate the response against the Jev contract with no extra fields | `0` |
 | `LAYA_TOURNAMENT_GROUP` | answer a `choice` with more options than this by elimination, in groups of this size, on `/v1/systemone` and `/v1/systemone/batch`, and raise their option cap from 100 to 255. See [Large choices](#large-choices-laya_tournament_group). Unset, or outside 2 to 100, is off | `0` |
 
 For a deployment published under a prefix such as `/laya`, set `LAYA_ROOT_PATH=/laya`.
@@ -292,14 +293,18 @@ or normalize a copy of the distribution.
 
 The gate row is the abstention report (#361), and it is the only way a caller can see that the gate
 it paid for ran. A request that sets `min_confidence` gets it; one that does not gets none of the
-three keys. `abstention` is one of three states, written on **every** answer of a gated request:
+three keys. `abstention` is one of three states, written on **every** answer of a gated request (unless
+`LAYA_JEV_STRICT` is set -- see below):
 `passed` (its confidence cleared the threshold), `abstained` (it fell below, and `low_confidence` is
 `true` on exactly those answers), or `unevaluated` (the answer carried no usable confidence, so the
 gate could not decide -- reporting that as a pass would be the same lie as reporting it as a flag).
 `abstention_threshold` echoes the threshold those states were measured against, which is what makes a
 batch run with per-class thresholds re-splittable after the fact. With `min_confidence` unset none of
 the three keys appear on any answer: absence is the report, not a fourth state, and it is how a caller
-tells an ungated run from a cleared gate. `min_confidence` of exactly `0.0` *was* set, so states are
+tells an ungated run from a cleared gate -- except under `LAYA_JEV_STRICT`, which rebuilds every
+answer from the contracted keys only and so drops all three whether or not the gate ran. Absence is
+not decisive there, and a strict client that needs the gate report has to turn strict mode off.
+`min_confidence` of exactly `0.0` *was* set, so states are
 reported, and nothing can fall below it, so every answer reads `passed` -- the echoed `0.0` is what
 distinguishes that from a pass at a real threshold. The answer itself is kept in every state; the gate
 marks, it does not drop.

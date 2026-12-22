@@ -1,5 +1,5 @@
 export const VERSION = "0.1.0";
-export { Agent, checkQuestion, toInternal, defaultTokenizer } from "./agent.js";
+export { Agent, checkQuestion, toInternal, defaultTokenizer, QTYPES, QTYPE_NAMES } from "./agent.js";
 export type { LongPredictOptions, LongResult, LongUsage, LongAnswer, LongWindow } from "./predict-long.js";
 export type {
   QuestionDef,
@@ -16,12 +16,12 @@ export type {
 } from "./agent.js";
 export { createNodeProvider, createWebProvider, feed, feedHead, loadNodeBundle, loadWebBundle, PINNED_REVISIONS, resolveRevision } from "./providers.js";
 export type { Batch, SessionProvider, ProviderOptions, NodeBundle, WebBundle } from "./providers.js";
-export { Router, normaliseName, DEFAULT_MODELS, digestsFromEnv, _digestsFromEnv } from "./router.js";
+export { Router, normaliseName, canonicalName, DEFAULT_MODELS, digestsFromEnv, _digestsFromEnv } from "./router.js";
 export type { RoutedResult, RoutedLongResult, RoutedLongPredictOptions, RouteDecision, ModelName, ModelSpec, BatchRequest, PredictBatchOptions, RouteBatchOptions, RouterOptions, RouteOptions } from "./router.js";
 export { shortlistChoice, predictShortlist, predictTournament, embedFnFromAgent, cached, cachedEmbedFn, DEFAULT_SHORTLIST_K, DEFAULT_SHORTLIST_MAXSIZE, DEFAULT_TOURNAMENT_GROUP } from "./shortlist.js";
 export type { EmbedFn, ShortlistMeta, TournamentMeta, CacheInfo, CachedEmbedFn } from "./shortlist.js";
-export { analyse, isEnglish, guessLatinLanguage, detectScript } from "./lang.js";
-export type { AnalyseResult, LatinProfile } from "./lang.js";
+export { analyse, analyse as detectLanguage, isEnglish, guessLatinLanguage, detectScript } from "./lang.js";
+export type { AnalyseOptions, AnalyseResult, LanguageDiagnostic, LanguageDiagnosticReason, LatinProfile } from "./lang.js";
 export { cleanEmailBody, emailState } from "./email.js";
 export {
   PredictContext,
@@ -66,9 +66,13 @@ export {
   softmax,
   confidenceFromProbs,
   answerConfidence,
+  eceScore,
+  jevConfidence,
   checkMinConfidence,
   checkMinConfidenceMap,
   flagLowConfidence,
+  applyConfidenceGate,
+  GATE_STATES,
   optionBucket,
   resolveMinConfidence,
   clampTemperature,
@@ -88,6 +92,7 @@ export type {
   SequenceStats,
   OptionStats,
   MinConfidence,
+  GateState,
   MinConfidenceMap,
   MinConfidenceBucket,
   MinConfidenceKey,

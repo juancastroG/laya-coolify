@@ -284,12 +284,14 @@ def _call_remote(
     head_max_len: Optional[int] = None,
     lang: Optional[str] = None,
     min_confidence: Optional[float] = None,
+    task: Optional[str] = None,
+    lang_guess: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send a decision request to a remote laya-serve HTTP instance via urllib.
 
     ``max_len`` / ``head_max_len`` travel in the body; laya-serve applies them
-    up to its ``LAYA_MAX_TOKEN_BUDGET`` ceiling.  ``lang`` / ``min_confidence``
-    are laya-serve ``BODY_CONTROLS`` too and ride in the same body.
+    up to its ``LAYA_MAX_TOKEN_BUDGET`` ceiling.  ``lang``, ``min_confidence``,
+    ``task`` and ``lang_guess`` are also sent in the request body.
     """
     url = base_url.rstrip("/")
     if not url.endswith("/v1/systemone"):
@@ -306,6 +308,10 @@ def _call_remote(
         payload["lang"] = lang
     if min_confidence is not None:
         payload["min_confidence"] = min_confidence
+    if task is not None:
+        payload["task"] = task
+    if lang_guess is not None:
+        payload["lang_guess"] = lang_guess
 
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
@@ -647,7 +653,7 @@ class LayaAgnoRouter:
     ) -> AgnoRouteDecision:
         """Convenience wrapper: route *message* using members from an ``AgnoTeam``.
 
-        Reads ``team.members`` (the Agno ``Team`` contract, ``agno>=1.1.14,<2``)
+        Reads ``team.members`` (the Agno ``Team`` contract, ``agno>=1.1.14,<4``)
         with a compat fallback to ``team.agents`` for hand-crafted mocks or test
         objects using the old attribute name.  Members may also be a callable factory
         (Agno supports dynamic member lists); it is called with no arguments.
@@ -800,8 +806,10 @@ class LayaAgnoGuardrail:
             message: A plain string, Agno ``RunResponse``, or dict.
 
         Returns:
-            The original *message* when it passes (``"raise"`` / ``"annotate"``
-            mode), the *rejection_message* string or annotated dict otherwise.
+            The original *message* when it passes (``"raise"`` / ``"filter"``
+            mode), the *rejection_message* string otherwise. ``"annotate"`` mode
+            always returns the annotated dict, pass or fail, with
+            ``guardrail["passed"]`` carrying the verdict.
 
         Raises:
             LayaAgnoGuardrailError: In ``"raise"`` mode when a violation is

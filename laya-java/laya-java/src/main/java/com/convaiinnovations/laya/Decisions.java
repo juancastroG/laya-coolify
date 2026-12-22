@@ -88,13 +88,6 @@ import java.util.Set;
  *       {@code int()} refuses it too — {@code ValueError} for a NaN, {@code OverflowError} for
  *       an infinity — so the verdict matches and only the wording differs: this one names the
  *       field, as the rest of the answer-shape refusals do.</li>
- *   <li>An {@code anyOf}/{@code oneOf} that is neither falsy nor iterable — a number, or
- *       {@code true} — is a {@link SchemaException} naming the key, where the reference raises
- *       {@code TypeError: 'int' object is not iterable} from inside its own comprehension. The
- *       truthiness itself is reproduced: a falsy {@code anyOf} falls through to {@code oneOf}
- *       and a truthy non-array reaches the same "got 0" refusal the reference raises. This is
- *       the <b>one</b> exception to the rule that a refusal message matches character for
- *       character.</li>
  *   <li>A top level that is not an object is a <b>compile error</b>, not a refusal:
  *       {@link #plan} takes a {@link Map}, where the reference raises
  *       {@code expected a JSON schema object, got list}. A caller who reaches it through an
@@ -132,11 +125,13 @@ public final class Decisions {
      *
      * @param kind     which of the three question types this property became
      * @param options  the choice's options in schema order; empty for a score or a noul
-     * @param minimum  the value of level 0 for a score, null otherwise. Without it a scale that
-     *     does not start at zero projects to the wrong number and nothing about the answer says so
+     * @param minimum  the value of level 0 for a score ({@link Long} when it fits in a 64-bit
+     *     signed integer, {@link BigInteger} otherwise), or null for non-score fields. Without it
+     *     a scale that does not start at zero projects to the wrong number and nothing about the
+     *     answer says so
      */
     public record Field(String name, Question.Type kind, Question question, List<Option> options,
-                        Long minimum) {
+                        Number minimum) {
 
         public Field {
             options = List.copyOf(options);
@@ -177,8 +172,10 @@ public final class Decisions {
          *     verdict is {@link ConfidenceGate.Gated#lowConfidence()} projects to <b>null</b>.
          *     The flag is read from the report rather than recomputed here, so the value a caller
          *     acts on and the state the gate reports cannot disagree
-         * @return the values, in the schema's property order. A field with no answer is absent
-         *     rather than null; nulls are legitimate values here, which is why the map is an
+         * @return the values, in the schema's property order. A field with no answer, a choice
+         *     naming none of its options, or a score whose level falls outside the field's levels
+         *     that the gate did not flag is absent rather than null; nulls are legitimate values
+         *     here, which is why the map is an
          *     unmodifiable {@link LinkedHashMap} and not {@code Map.copyOf}
          */
         public Map<String, Object> project(Map<String, Answer> answers,
@@ -197,78 +194,135 @@ public final class Decisions {
                     values.put(field.name(), null);
                     continue;
                 }
-                values.put(field.name(), value(field, answer));
+                Object value = value(field, answer);
+                if (value != OMITTED) {
+                    values.put(field.name(), value);
+                }
             }
             return Collections.unmodifiableMap(values);
         }
 
+        /** What {@link #value} returns for an answer with no usable value; never null, a legal value. */
+        private static final Object OMITTED = new Object();
+
         private static Object value(Field field, Answer answer) {
             switch (field.kind()) {
                 case NOUL: {
+                    double p = expect(field, answer, Answer.Noul.class).noul();
+                    if (!Double.isFinite(p)) {
+                        return OMITTED;
+                    }
                     // `>=`, so exactly 0.5 is true. Spelled `>` this flips on that one value and
                     // on no other, which is why the fixture carries 0.5 and the double just
                     // below it.
-                    return expect(field, answer, Answer.Noul.class).noul() >= 0.5;
+                    return p >= 0.5;
                 }
                 case SCORE: {
                     Answer.Score score = expect(field, answer, Answer.Score.class);
+                    int levels = field.question().labels().size();
                     long level;
-                    if (!score.probabilities().isEmpty()) {
-                        level = argmax(score.probabilities());
+                    Map<String, Double> probabilities = score.probabilities();
+                    if (probabilities != null && !probabilities.isEmpty()) {
+                        BigInteger best = argmax(probabilities);
+                        if (best == null || best.signum() < 0
+                                || best.compareTo(BigInteger.valueOf(levels)) >= 0) {
+                            return OMITTED;
+                        }
+                        level = best.longValue();
                     } else {
-                        // Refused rather than narrowed. `(long)` on a non-finite double is silent
-                        // -- NaN becomes 0 and +Infinity becomes Long.MAX_VALUE -- so
-                        // `minimum + level` would project 1 for a NaN and
-                        // -9223372036854775808 for an infinity onto a field the schema declared
-                        // as 1..3, with nothing in the Decision saying so. CPython's `int()`
-                        // refuses both (ValueError for a NaN, OverflowError for an infinity),
-                        // and this is the one arithmetic path `expect` does not cover.
                         if (!Double.isFinite(score.score())) {
-                            throw new IllegalArgumentException(String.format(
-                                    "%s is a score field, so its score must be finite and is %s",
-                                    field.name(), pythonStr(score.score())));
+                            return OMITTED;
                         }
                         // `score` is already the 0-based LEVEL INDEX, so it is rounded on its own
                         // with no `minimum` subtracted first. Math.rint is Python's round: half to
                         // even. Math.round is half up and gives 3 for 2.5.
                         level = (long) Math.rint(score.score());
+                        // A level outside the field's own levels is omitted, just as an unknown
+                        // choice label is: returning `minimum + level` unchecked would hand back a
+                        // value the schema forbids.
+                        if (level < 0 || level >= levels) {
+                            return OMITTED;
+                        }
                     }
-                    return (field.minimum() == null ? 0L : field.minimum()) + level;
+                    BigInteger base = field.minimum() == null
+                            ? BigInteger.ZERO : toBigInteger(field.minimum());
+                    return narrowInteger(base.add(BigInteger.valueOf(level)));
                 }
                 default: {
                     String label = expect(field, answer, Answer.Choice.class).choice();
+                    if (label == null) {
+                        // A JSON null choice is the null option's label: Python's _choice_label(None).
+                        label = "null";
+                    }
                     for (Option option : field.options()) {
                         if (option.label().equals(label)) {
                             return option.value();
                         }
                     }
-                    // A label no option carries comes back as the label. The model is constrained
-                    // to the options, so this only reaches a hand-built answer -- and raising
-                    // would turn a caller's own test double into a crash.
-                    return label;
+                    // A label no option carries is omitted, as an absent answer is. Passing it
+                    // through handed back a value the schema forbids (the string "99" for an
+                    // enum of 10 and 20); raising would turn a caller's own test double into a
+                    // crash. The decoder is constrained to the options it is given, so only an
+                    // answer not decoded against this field's options reaches this: hand-built,
+                    // rewritten by a hook, or decoded for another schema.
+                    return OMITTED;
                 }
             }
         }
 
         /**
-         * The index of the largest probability, keyed {@code "0"}, {@code "1"}, ...
+         * The canonical integer index with the largest finite probability, or {@code null} when
+         * no canonical integer key is present or any canonical key carries a {@code null} or
+         * non-finite probability.
          *
-         * <p>Strictly greater, so a tie takes the <b>earliest</b> level, which is what Python's
-         * {@code max} over a range does. A missing index counts as 0.0 rather than being skipped,
-         * so the index space stays the level space.
+         * <p>Mirrors Python's {@code _project}: only keys equal to {@code str(int(key))} are
+         * considered (ignoring {@code "01"}, {@code " 1"}, {@code "+1"}, non-integers), and ties
+         * go to the <b>earliest</b> (numerically smallest) index.
          */
-        private static long argmax(Map<String, Double> probabilities) {
-            long best = 0;
+        private static BigInteger argmax(Map<String, Double> probabilities) {
+            BigInteger best = null;
             double highest = Double.NEGATIVE_INFINITY;
-            for (int i = 0; i < probabilities.size(); i++) {
-                Double probability = probabilities.get(Integer.toString(i));
-                double value = probability == null ? 0.0 : probability;
-                if (value > highest) {
-                    highest = value;
-                    best = i;
+            for (Map.Entry<String, Double> entry : probabilities.entrySet()) {
+                String key = entry.getKey();
+                if (!isCanonicalInteger(key)) {
+                    continue;
+                }
+                Double probability = entry.getValue();
+                if (probability == null || !Double.isFinite(probability)) {
+                    return null;
+                }
+                BigInteger index = new BigInteger(key);
+                double weight = probability;
+                if (best == null || weight > highest
+                        || (weight == highest && index.compareTo(best) < 0)) {
+                    best = index;
+                    highest = weight;
                 }
             }
             return best;
+        }
+
+        private static boolean isCanonicalInteger(String key) {
+            if (key == null || key.isEmpty()) {
+                return false;
+            }
+            int len = key.length();
+            if (len == 1) {
+                char c = key.charAt(0);
+                return c >= '0' && c <= '9';
+            }
+            int start = key.charAt(0) == '-' ? 1 : 0;
+            char first = key.charAt(start);
+            if (first < '1' || first > '9') {
+                return false;
+            }
+            for (int i = start + 1; i < len; i++) {
+                char c = key.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static <T extends Answer> T expect(Field field, Answer answer, Class<T> wanted) {
@@ -446,11 +500,13 @@ public final class Decisions {
             if (!truthy(union)) {
                 union = prop.get("oneOf");
             }
-            if (union instanceof List) {
+            // The reference also requires every member to be an object schema (`all(isinstance(b,
+            // dict) ...)`): a union with `true` or `null` in it is no Optional[...] wrapper and
+            // falls through to "unsupported schema", rather than having that member dropped.
+            if (union instanceof List && ((List<?>) union).stream().allMatch(b -> b instanceof Map)) {
                 List<Map<String, Object>> branches = new ArrayList<>();
                 for (Object candidate : (List<?>) union) {
-                    if (candidate instanceof Map
-                            && !"null".equals(((Map<?, ?>) candidate).get("type"))) {
+                    if (!"null".equals(((Map<?, ?>) candidate).get("type"))) {
                         branches.add((Map<String, Object>) candidate);
                     }
                 }
@@ -533,24 +589,23 @@ public final class Decisions {
         if (values.isEmpty()) {
             throw new SchemaException(path + ": 'enum' must not be empty");
         }
-        boolean allBoolean = true;
-        for (Object value : values) {
-            allBoolean &= value instanceof Boolean;
-        }
-        if (allBoolean) {
-            // An enum of nothing but booleans is a noul, not a two-option choice: the labels
-            // would be "True"/"False" and the head would be asked to pick between them.
-            return noulField(name, description);
-        }
         List<Option> options = new ArrayList<>(values.size());
         Set<String> labels = new LinkedHashSet<>();
         for (Object value : values) {
-            String label = value == null ? "null" : pythonStr(value);
+            // As Python's _choice_label: a boolean is "true"/"false", not str(True) "True".
+            String label = value == null ? "null"
+                    : value instanceof Boolean ? value.toString() : pythonStr(value);
             options.add(new Option(label, value));
             labels.add(label);
         }
         if (labels.size() != options.size()) {
             throw new SchemaException(path + ": enum values produce duplicate choice labels");
+        }
+        // Only two distinct booleans are a noul. A const false is a one-option choice: as a noul
+        // its answer could come back true, a value the schema forbids.
+        if (values.size() == 2 && values.get(0) instanceof Boolean
+                && values.get(1) instanceof Boolean) {
+            return noulField(name, description);
         }
         Map<String, Object> criteria = new LinkedHashMap<>();
         for (Option option : options) {
@@ -567,6 +622,23 @@ public final class Decisions {
         return new Field(name, Question.Type.NOUL, question, List.of(), null);
     }
 
+    private static final BigInteger MIN_LONG = BigInteger.valueOf(Long.MIN_VALUE);
+    private static final BigInteger MAX_LONG = BigInteger.valueOf(Long.MAX_VALUE);
+
+    private static BigInteger toBigInteger(Object value) {
+        if (value instanceof BigInteger) {
+            return (BigInteger) value;
+        }
+        return BigInteger.valueOf(((Number) value).longValue());
+    }
+
+    private static Number narrowInteger(BigInteger value) {
+        if (value.compareTo(MIN_LONG) >= 0 && value.compareTo(MAX_LONG) <= 0) {
+            return value.longValue();
+        }
+        return value;
+    }
+
     private static Field scoreField(String path, String name, Map<String, Object> prop,
                                     String description) {
         Object lo = prop.get("minimum");
@@ -575,27 +647,28 @@ public final class Decisions {
             throw new SchemaException(path + ": a numeric field needs integer 'minimum' and"
                     + " 'maximum' to become a score");
         }
-        long low = ((Number) lo).longValue();
-        long high = ((Number) hi).longValue();
-        if (high < low) {
-            throw new SchemaException(String.format("%s: 'maximum' %d is below 'minimum' %d",
+        BigInteger low = toBigInteger(lo);
+        BigInteger high = toBigInteger(hi);
+        if (high.compareTo(low) < 0) {
+            throw new SchemaException(String.format("%s: 'maximum' %s is below 'minimum' %s",
                     path, high, low));
         }
-        long span = high - low + 1;
-        if (span > MAX_SCORE_LEVELS) {
+        BigInteger span = high.subtract(low).add(BigInteger.ONE);
+        if (span.compareTo(BigInteger.valueOf(MAX_SCORE_LEVELS)) > 0) {
             throw new SchemaException(String.format(
-                    "%s: %d levels exceeds MAX_SCORE_LEVELS=%d; narrow the range or use an enum",
+                    "%s: %s levels exceeds MAX_SCORE_LEVELS=%d; narrow the range or use an enum",
                     path, span, MAX_SCORE_LEVELS));
         }
-        List<String> levels = new ArrayList<>((int) span);
-        for (long level = low; level <= high; level++) {
-            levels.add(Long.toString(level));
+        int levelCount = span.intValueExact();
+        List<String> levels = new ArrayList<>(levelCount);
+        for (int i = 0; i < levelCount; i++) {
+            levels.add(low.add(BigInteger.valueOf(i)).toString());
         }
         Question question = Question.score(
                 description != null ? description
-                        : String.format("Score `%s` from %d to %d", name, low, high),
+                        : String.format("Score `%s` from %s to %s", name, low, high),
                 levels);
-        return new Field(name, Question.Type.SCORE, question, List.of(), low);
+        return new Field(name, Question.Type.SCORE, question, List.of(), narrowInteger(low));
     }
 
     /**
@@ -677,8 +750,10 @@ public final class Decisions {
         for (String[] local : locals) {
             Object defs = root.get(local[1]);
             if (((String) ref).startsWith(local[0]) && defs instanceof Map) {
-                Object target = ((Map<String, Object>) defs)
-                        .get(((String) ref).substring(local[0].length()));
+                // Python's _unescape_pointer_token: '~1' is '/', then '~0' is '~'; the suffix is one key.
+                String name = ((String) ref).substring(local[0].length())
+                        .replace("~1", "/").replace("~0", "~");
+                Object target = ((Map<String, Object>) defs).get(name);
                 if (target instanceof Map) {
                     found = (Map<String, Object>) target;
                 }
@@ -726,16 +801,16 @@ public final class Decisions {
      */
     public static Decision decide(Predictor runner, Object state, Map<String, Object> schema,
                                   Map<String, Question> questions, Double minConfidence) {
-        return decide(runner, state, schema, questions,
-                answers -> ConfidenceGate.apply(answers, minConfidence));
+        requireSchemaOrQuestions(schema, questions);
+        return decide(runner, state, schema, questions, gatingFor(minConfidence));
     }
 
     /** Decides one state, gating each answer at its own option-count bucket's threshold. */
     public static Decision decide(Predictor runner, Object state, Map<String, Object> schema,
                                   Map<String, Question> questions,
                                   Map<String, ? extends Number> minConfidence) {
-        return decide(runner, state, schema, questions,
-                answers -> ConfidenceGate.apply(answers, minConfidence));
+        requireSchemaOrQuestions(schema, questions);
+        return decide(runner, state, schema, questions, gatingFor(minConfidence));
     }
 
     /** Decides many states against one schema in one batched call, ungated. */
@@ -776,8 +851,8 @@ public final class Decisions {
                                              Map<String, Object> schema,
                                              Map<String, Question> questions,
                                              Double minConfidence) {
-        return decideBatch(runner, states, schema, questions,
-                answers -> ConfidenceGate.apply(answers, minConfidence));
+        requireSchemaOrQuestions(schema, questions);
+        return decideBatch(runner, states, schema, questions, gatingFor(minConfidence));
     }
 
     /** Decides many states, gating each answer at its own option-count bucket's threshold. */
@@ -785,8 +860,8 @@ public final class Decisions {
                                              Map<String, Object> schema,
                                              Map<String, Question> questions,
                                              Map<String, ? extends Number> minConfidence) {
-        return decideBatch(runner, states, schema, questions,
-                answers -> ConfidenceGate.apply(answers, minConfidence));
+        requireSchemaOrQuestions(schema, questions);
+        return decideBatch(runner, states, schema, questions, gatingFor(minConfidence));
     }
 
     /** How a decision's answers are gated: one of {@link ConfidenceGate}'s two {@code apply}s. */
@@ -794,9 +869,25 @@ public final class Decisions {
         Optional<Map<String, ConfidenceGate.Gated>> of(Map<String, Answer> answers);
     }
 
+    private static Gating gatingFor(Double minConfidence) {
+        if (minConfidence == null) {
+            return answers -> Optional.empty();
+        }
+        double threshold = ConfidenceGate.checkMinConfidence(minConfidence);
+        return answers -> ConfidenceGate.applyValidated(answers, threshold);
+    }
+
+    private static Gating gatingFor(Map<String, ? extends Number> minConfidence) {
+        if (minConfidence == null) {
+            return answers -> Optional.empty();
+        }
+        Map<String, Double> thresholds = ConfidenceGate.checkMinConfidenceMap(minConfidence);
+        return answers -> ConfidenceGate.applyValidated(answers, thresholds);
+    }
+
     private static Decision decide(Predictor runner, Object state, Map<String, Object> schema,
                                    Map<String, Question> questions, Gating gating) {
-        Plan plan = planFor(schema, questions);
+        Plan plan = schema == null ? null : plan(schema);
         Map<String, Question> asked = plan == null ? questions : plan.questions();
         return decided(plan, runner.predict(state, asked), gating);
     }
@@ -804,7 +895,7 @@ public final class Decisions {
     private static List<Decision> decideBatch(BatchPredictor runner, List<?> states,
                                               Map<String, Object> schema,
                                               Map<String, Question> questions, Gating gating) {
-        Plan plan = planFor(schema, questions);
+        Plan plan = schema == null ? null : plan(schema);
         Map<String, Question> asked = plan == null ? questions : plan.questions();
         List<Prediction> predictions = runner.predictBatch(states, asked);
         List<Decision> out = new ArrayList<>(predictions.size());
@@ -814,11 +905,11 @@ public final class Decisions {
         return List.copyOf(out);
     }
 
-    private static Plan planFor(Map<String, Object> schema, Map<String, Question> questions) {
+    private static void requireSchemaOrQuestions(Map<String, Object> schema,
+                                                 Map<String, Question> questions) {
         if ((schema == null) == (questions == null)) {
             throw new IllegalArgumentException("pass exactly one of schema= or questions=");
         }
-        return schema == null ? null : plan(schema);
     }
 
     private static Decision decided(Plan plan, Prediction prediction, Gating gating) {

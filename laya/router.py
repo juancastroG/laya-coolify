@@ -57,8 +57,10 @@ DEFAULT_MODELS = {
 
 #: The lane for what the encoders cannot read, served by vegaml's universal reader through
 #: `laya.Agent(vegaml=True)` when the Router is built with `vega` on (the default when vegaml is
-#: installed): images, speech and video, states past the encoders' 8,192 tokens, and questions
-#: with fitted heads. Text the encoders can read keeps going to the encoders exactly as before.
+#: installed): images, speech and video, states past the encoders' 8,192 tokens, questions with
+#: heads fitted on the resident vega agent, and the workflows whose shipped heads beat the
+#: encoders (`laya.fitted.sends_to_vega`). Other text goes to the encoders, unless the Router is
+#: built with `vega_default=True`.
 VEGA_MODEL = "vega"
 VEGA_REPO = "nandakishorm/vega-U"
 
@@ -283,6 +285,21 @@ def _english_from_code(value: Any) -> Optional[bool]:
     return primary in _ENGLISH_SUBTAGS
 
 
+def _takes_kwarg(fn, name: str) -> bool:
+    """Whether `fn` can be given `name=` as a keyword, read from its signature.
+
+    The general form of `_takes_lang` below, which is this with `name="lang"`; everything that
+    docstring argues about the parameter kind and about a signature `inspect` cannot read applies
+    here unchanged, because this is the same body.
+    """
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except Exception:                      # see `_takes_lang`: any failure to introspect means "unknown"
+        return True
+    return any((p.name == name and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+               or p.kind is p.VAR_KEYWORD for p in params)
+
+
 def _takes_lang(fn) -> bool:
     """Whether `fn` can be given `lang=` as a keyword, read from its signature.
 
@@ -303,12 +320,7 @@ def _takes_lang(fn) -> bool:
       awkward to introspect. (A `__call__` object is not this case: `inspect` reads its `__call__`
       and it is handled like any other signature.)
     """
-    try:
-        params = inspect.signature(fn).parameters.values()
-    except Exception:                      # see above: any failure to introspect means "unknown"
-        return True
-    return any((p.name == "lang" and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
-               or p.kind is p.VAR_KEYWORD for p in params)
+    return _takes_kwarg(fn, "lang")
 
 
 class _ScanLong:
@@ -570,13 +582,30 @@ class _InFlightBuild:
 
     `done` is signalled once the build finishes (or fails), releasing callers waiting
     for this specific checkpoint. `error` records any exception raised during the build
-    so concurrent waiting callers unblock and receive the failure instead of deadlocking.
+    so callers that joined the build share its result or its failure. A retired build
+    still answers those callers but cannot populate the cache under a reused name.
     """
-    __slots__ = ("done", "error")
+    __slots__ = ("done", "error", "retired", "agent")
 
     def __init__(self):
         self.done = threading.Event()
         self.error: Optional[BaseException] = None
+        self.retired = False
+        self.agent = None
+
+
+def _vega_default(value: Optional[bool]) -> Optional[bool]:
+    """`Router(vega_default=...)` as given, else `LAYA_VEGA_DEFAULT`, else None (the default).
+
+    Read the way `laya.serve` reads its other switches: unset or blank means the default, so a
+    `.env` line declared and left empty changes nothing; 0, false, no or off mean False, and any
+    other value means True."""
+    if value is not None:
+        return bool(value)
+    raw = os.environ.get("LAYA_VEGA_DEFAULT")
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
 class Router(HookRegistry):
@@ -753,6 +782,18 @@ class Router(HookRegistry):
         # A state estimated past this many tokens goes to vega, because no encoder checkpoint can
         # read it whole; 8,192 is `laya-multilingual` at `max_len=8192`, the most any encoder takes.
         vega_over_tokens: int = 8192,
+        # Where text goes. None, the default: to the encoders by language, with vega kept for
+        # media, long states, heads fitted on the vega agent, and the workflows whose shipped heads
+        # beat the encoders (`laya.fitted.sends_to_vega`). On short English decisions the English
+        # encoder matched vega with its shipped heads on held-out records and ran 5 to 10 times
+        # faster on a CPU, which is why it is the default. True: all text to vega, single requests
+        # and batches alike, and the encoders answer only a request that names one with `model=`
+        # or `task=` (or matches a workflow under the opt-in `auto_task_detection`). False: all
+        # text the encoders can read stays on them, the shipped workflows included, as in laya
+        # 0.5. Left out, it is read from `LAYA_VEGA_DEFAULT` (unset or blank means None; 0, false,
+        # no or off mean False; anything else True), so a server, the CLI and the MCP server can
+        # switch without code. No effect when the Router has no vega lane.
+        vega_default: Optional[bool] = None,
     ):
         self.hooks = normalise_hooks(hooks, on_predict_start, on_predict_end)
         self.hooks_raise = bool(hooks_raise)
@@ -817,6 +858,7 @@ class Router(HookRegistry):
         self._build_lock = threading.Lock()
         self._loading: Dict[str, _InFlightBuild] = {}
         self.vega_over_tokens = int(vega_over_tokens)
+        self.vega_default = _vega_default(vega_default)
         self._vega_spec: Any = None
         self._install_vega(vega)
         if preload:
@@ -852,12 +894,56 @@ class Router(HookRegistry):
         """Whether this Router has a vega lane to route media, long states and fitted heads to."""
         return self._vega_spec is not None
 
-    def _vega_heads(self) -> set:
-        """The question ids a resident vega agent has fitted heads for, or nothing."""
+    def _vega_for_routing(self):
+        # After eviction _build returns the same constructor-supplied agent. Its heads
+        # still decide routing, without a load or a change to the LRU order.
         agent = self._agents.get(VEGA_MODEL)
+        if agent is None and not isinstance(self._vega_spec, (bool, str)):
+            agent = self._vega_spec
+        return agent
+
+    def _vega_heads(self) -> set:
+        """The question ids the vega agent has fitted heads for, or nothing."""
+        agent = self._vega_for_routing()
         engine = getattr(agent, "vega", None)
         heads = getattr(engine, "heads", None)
         return set(heads) if isinstance(heads, dict) else set()
+
+    def _fitted_questions(self, questions: Optional[Dict[str, Any]]) -> set:
+        """The questions that send a call to this Router's vega lane because a head shipped in
+        `laya.fitted` answers them and their workflow is one where vega with its heads beat the
+        English encoder on held-out records (`laya.fitted.sends_to_vega`: tool-calling,
+        model-routing and ai-ops-triage in 0.6.0). The other shipped heads answer once a call is
+        on vega for another reason, or with `vega_default=True`. None with `vega_default=False`.
+
+        Matched on what each question asks, without loading anything. Only the default reader
+        carries those heads, so a lane built on another reader (`vega="4b"`, a Hub id, a local
+        dir) counts none; an attached agent answers for itself."""
+        if not questions or getattr(self, "_vega_spec", None) is None:
+            return set()
+        if getattr(self, "vega_default", None) is False:
+            return set()          # text the encoders can read stays on them, as asked
+        from . import fitted as _fitted
+
+        attached = self._vega_for_routing()
+        if attached is not None and hasattr(attached, "fitted_routes"):
+            try:
+                routes = attached.fitted_routes(questions)
+                shipped = set(_fitted.names())
+                return {q for q, hit in routes.items() if isinstance(hit, dict)
+                        and hit.get("policy") in shipped and _fitted.sends_to_vega(hit["policy"])}
+            except Exception:  # an attached agent that cannot say routes nothing extra
+                return set()
+        if self._vega_spec is not True:
+            return set()
+        return set(_fitted.router_match(questions))
+
+    def _batch_allows_vega(self, questions: Optional[Dict[str, Any]]) -> bool:
+        """Whether `route_batch` lets a request reach the vega lane: with `vega_default` on, or when
+        the request asks a question of a workflow `laya.fitted.sends_to_vega`, so such a request
+        gets the same checkpoint batched as alone. Otherwise a batched request stays on the
+        encoders, a long state or a head fitted on the resident vega agent included, as before."""
+        return bool(getattr(self, "vega_default", False) or self._fitted_questions(questions))
 
     # ------------------------------------------------------------------ registry
     def resolve(self, name: Any) -> str:
@@ -919,11 +1005,12 @@ class Router(HookRegistry):
                     else:
                         table[key] = old
                 raise
-            replaced = before[0] is not missing and before[0] != self.models[key]
-        if replaced:
-            freed = self._unload_key(key)       # outside the lock, waiting for a build of the old source
-            if freed:
-                self._dispatch_lifecycle("on_evict", freed)
+            if before[0] is missing or before[0] == self.models[key]:
+                return key
+            pending, freed = self._retire_locked(key)
+        if pending is not None:
+            pending.wait()
+        self._dispatch_lifecycle("on_evict", freed)
         return key
 
     def unregister(self, name: str) -> None:
@@ -934,22 +1021,29 @@ class Router(HookRegistry):
         build of it, so a request that already holds it finishes; a request that names it afterwards
         gets the usual unknown-model error.
         """
-        key = self.resolve(name)
-        if key in DEFAULT_MODELS:
-            raise ValueError("%r is a built-in checkpoint and cannot be unregistered" % key)
-        if key == self.default:
-            raise ValueError("%r is this Router's default checkpoint; set another default before "
-                             "unregistering it" % key)
         with self._lock:
-            self.models.pop(key, None)      # first, so no new load can start a build of it
-        freed = self._unload_key(key)       # waits for a build that had already read its source
-        with self._lock:
-            for table in (self.descriptions, self.sha256_digests, self.revisions):
+            key = self.resolve(name)
+            if key in DEFAULT_MODELS:
+                raise ValueError("%r is a built-in checkpoint and cannot be unregistered" % key)
+            if key == self.default:
+                raise ValueError("%r is this Router's default checkpoint; set another default before "
+                                 "unregistering it" % key)
+            for table in (self.models, self.descriptions, self.sha256_digests, self.revisions):
                 table.pop(key, None)
-            self._agents.pop(key, None)
-            if key in self._order:
-                self._order.remove(key)
+            pending, freed = self._retire_locked(key)
+        if pending is not None:
+            pending.wait()
         self._dispatch_lifecycle("on_evict", freed)
+
+    def _retire_locked(self, key: str) -> Tuple[Optional[threading.Event], List[str]]:
+        # Detach the resident before the name can be reused. Leave a pending build visible
+        # to unload(), but never let it publish into the replacement's cache.
+        old = self._loading.get(key)
+        pending = None
+        if old is not None and not old.retired:
+            old.retired = True
+            pending = old.done
+        return pending, self._drop_locked(key) if key in self._agents else []
 
     @property
     def registered(self) -> Dict[str, Dict[str, Any]]:
@@ -1019,56 +1113,61 @@ class Router(HookRegistry):
     def load(self, name: str):
         """Return the Agent for `name`, downloading and building it on first use.
 
-        Concurrent callers share a single Agent instead of building duplicates.
+        Concurrent callers share one build per registration. Replacing or removing a
+        registration lets callers already waiting for its build finish with that Agent
+        without caching it under the replacement's name.
         """
-        key = self.resolve(name)
-        while True:
-            with self._lock:
-                if key in self._agents:
-                    self._touch(key)
-                    return self._agents[key]
-                inflight = self._loading.get(key)
-                if inflight is None:
-                    inflight = _InFlightBuild()
-                    self._loading[key] = inflight
-                    break
-            inflight.done.wait()
-            if inflight.error is not None:
-                raise inflight.error
+        with self._lock:
+            key = self.resolve(name)
+            if key in self._agents:
+                self._touch(key)
+                return self._agents[key]
+            previous = self._loading.get(key)
+            join = previous is not None and not previous.retired
+            if not join:
+                # Capture the registration before waiting. Even a second replacement must
+                # not change the source or pins of a request already queued for this one.
+                checkpoint = self._checkpoint_config(key)
+                inflight = _InFlightBuild()
+                self._loading[key] = inflight
 
-        agent = None
-        evicted = []
+        if join:
+            previous.done.wait()
+            if previous.error is not None:
+                raise previous.error
+            return previous.agent
+
         try:
+            if previous is not None:
+                # Keep unload() waiting for the whole chain without sharing the retired result.
+                previous.done.wait()
+                del previous
             with self._build_lock:
                 with self._lock:
-                    # Built (or attached) while this caller waited for the build lock.
-                    if key in self._agents:
+                    if not inflight.retired and key in self._agents:
                         self._touch(key)
-                        agent = self._agents[key]
-                        if self._loading.get(key) is inflight:
-                            self._loading.pop(key, None)
-                        inflight.done.set()
-                        return agent
-                built_agent = self._build(key)
+                        inflight.agent = self._agents[key]
+                        return inflight.agent
+                agent = self._build(key, checkpoint)
                 with self._lock:
+                    if inflight.retired:
+                        inflight.agent = agent
+                        return agent
                     if key in self._agents:      # attached while it was building: keep that one
                         self._touch(key)
-                        agent = self._agents[key]
-                    else:
-                        agent = built_agent
-                        self._agents[key] = agent
-                        self._order.append(key)
-                        evicted = self._evict_locked()
-                    if self._loading.get(key) is inflight:
-                        self._loading.pop(key, None)
-                    inflight.done.set()
+                        inflight.agent = self._agents[key]
+                        return inflight.agent
+                    inflight.agent = self._agents[key] = agent
+                    self._order.append(key)
+                    evicted = self._evict_locked()
         except BaseException as e:
+            inflight.error = e
+            raise
+        finally:
             with self._lock:
                 if self._loading.get(key) is inflight:
                     self._loading.pop(key, None)
-                inflight.error = e
                 inflight.done.set()
-            raise
 
         # Lifecycle hooks fire after the lock is released, so a hook can safely call the Router.
         self._dispatch_lifecycle("on_evict", evicted)
@@ -1077,7 +1176,14 @@ class Router(HookRegistry):
                  raise_errors=self.hooks_raise, lock=self._hooks_lock, timeout=self.hooks_timeout)
         return agent
 
-    def _build(self, key: str):
+    def _checkpoint_config(self, key: str):
+        source = self.models.get(key)
+        digests = _digest_entry(self.sha256_digests, key)
+        # Both a [repo, subfolder] pair and a caller's digest map can be edited in place.
+        return (tuple(source) if isinstance(source, list) else source, self.revisions.get(key),
+                digests.copy() if isinstance(digests, dict) else digests)
+
+    def _build(self, key: str, checkpoint=None):
         """Construct the Agent for `key`: config is read under `_lock`, the build runs outside it."""
         from .agent import Agent
         if key == VEGA_MODEL and self._vega_spec is not None:
@@ -1086,24 +1192,24 @@ class Router(HookRegistry):
             from .vega import VegaAgent
             return VegaAgent(vegaml=self._vega_spec, device=self.device, token=self.token)
         with self._lock:
-            if self.models.get(key) is None:
+            source, revision, digests = checkpoint or self._checkpoint_config(key)
+            if source is None:
                 raise ValueError("checkpoint %r has no source to load from: it was attached as a built Agent "
                                  "and is no longer resident; attach it again, or register a path or repo" % key)
-            repo, sub = _split(self.models[key])
+            repo, sub = _split(source)
             kwargs = {"device": self.device, "token": self.token, "subfolder": sub}
             # A None or blank entry in `revisions` is "no pin of its own", so the checkpoint
             # inherits `revision`. Reading it as a pin of nothing dropped the caller's `revision`
             # and handed that one checkpoint to `$LAYA_REVISION` instead, which is the opposite of
             # what asking for a pin means.
-            model_revision = _revision_pin(self.revisions.get(key)) or _revision_pin(self.revision)
+            model_revision = _revision_pin(revision) or _revision_pin(self.revision)
             if model_revision is not None:
                 kwargs["revision"] = model_revision
             # Safe to merge last for the names above, which `agent_kwargs` refuses -- but not for
             # `expected_sha256`, which is deliberately reachable through `agent_kwargs` and is
             # therefore merged with this checkpoint's entry rather than replaced by it.
             kwargs.update(self.agent_kwargs)
-            expected = _merge_expected_digests(kwargs.pop("expected_sha256", None),
-                                               _digest_entry(self.sha256_digests, key))
+            expected = _merge_expected_digests(kwargs.pop("expected_sha256", None), digests)
             if expected is not None:
                 kwargs["expected_sha256"] = expected
         return Agent(repo, **kwargs)
@@ -1180,7 +1286,14 @@ class Router(HookRegistry):
         checkpoint resident, routing is effectively free -- which is what you want in a
         server or a demo. `max_loaded` is raised to fit both the requested checkpoints and
         all already-resident agents, so incremental preloading does not evict either.
+
+        Without `names`, every encoder checkpoint; with the vega lane on and `vega_default=True`,
+        what that routing will choose without being told: the vega lane (plus `typed-decisions`
+        under `auto_task_detection`), and an encoder named with `model=` loads on first use. The
+        vega lane otherwise loads on its first request, as a media request always did.
         """
+        if names is None and self.vega_enabled and getattr(self, "vega_default", False):
+            names = [VEGA_MODEL] + (["typed-decisions"] if self.auto_task_detection else [])
         if names is None:
             # Every checkpoint that has a source to build from; an `attach`ed agent registered
             # without one is resident already and would raise here once evicted.
@@ -1197,32 +1310,34 @@ class Router(HookRegistry):
                 self.load(n)
         return self
 
+    def _drop_locked(self, key: str) -> List[str]:
+        agent = self._agents.pop(key, None)
+        if key in self._order:
+            self._order.remove(key)
+        freed = [key] if agent is not None else []
+        del agent
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if hasattr(torch, "xpu") and torch.xpu.is_available():
+                torch.xpu.empty_cache()
+            if hasattr(torch, "mps") and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+        return freed
+
     def _unload_key(self, key: str) -> List[str]:
-        """`unload` for a canonical key that may already be gone from `models`; returns what it freed."""
-        freed: List[str] = []
         while True:
             with self._lock:
                 inflight = self._loading.get(key)
-                if inflight is None:
-                    agent = self._agents.pop(key, None)
-                    if key in self._order:
-                        self._order.remove(key)
-                    freed = [key] if agent is not None else []
-                    del agent
-                    gc.collect()
-                    try:
-                        import torch
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                        if hasattr(torch, "xpu") and torch.xpu.is_available():
-                            torch.xpu.empty_cache()
-                        if hasattr(torch, "mps") and torch.backends.mps.is_available():
-                            torch.mps.empty_cache()
-                    except Exception:
-                        pass
-                    break
+                if inflight is None or inflight.retired:
+                    return self._drop_locked(key)
             inflight.done.wait()
-        return freed
+            if inflight.retired:
+                return []
 
     def unload(self, name: Optional[str] = None):
         """Free one model, or all of them."""
@@ -1235,8 +1350,10 @@ class Router(HookRegistry):
         else:
             while True:
                 with self._lock:
-                    inflights = list(self._loading.values())
-                    if not inflights:
+                    # A completed build holds its Agent for joining callers. Keep only its
+                    # event here so unload can release the last reference before on_evict.
+                    pending = [build.done for build in self._loading.values()]
+                    if not pending:
                         freed = list(self._order)
                         self._agents.clear()
                         self._order.clear()
@@ -1252,8 +1369,8 @@ class Router(HookRegistry):
                         except Exception:
                             pass
                         break
-                for inflight in inflights:
-                    inflight.done.wait()
+                for done in pending:
+                    done.wait()
 
         self._dispatch_lifecycle("on_evict", freed)
 
@@ -1287,6 +1404,22 @@ class Router(HookRegistry):
             return spec
         model_id = getattr(spec, "model_id", None)
         return model_id if isinstance(model_id, str) else VEGA_REPO
+
+    def _repo_for(self, key: str):
+        """The repo an explicit `model=`/`task=` decision for `key` reports.
+
+        `self.models` holds the encoder checkpoints, and vega is not one of them -- it is reached
+        through `_vega_spec` -- so `Router(vega=...).route(..., model="vega")` reported `repo=None`
+        while the automatic vega routes below report the reader `_vega_repo` names. A registered
+        checkpoint still wins, so a `register("vega", ...)` keeps reporting its own source.
+
+        `.get`, not `[]`: a concurrent `unregister` can remove the name between `resolve` and this
+        lookup, and the decision then reports no repo rather than raising.
+        """
+        spec = self.models.get(key)
+        if spec is None and key == VEGA_MODEL and getattr(self, "_vega_spec", None) is not None:
+            return self._vega_repo()
+        return _repo_str(spec)
 
     # ------------------------------------------------------------------ routing
     def route(
@@ -1346,12 +1479,15 @@ class Router(HookRegistry):
         """Decide which checkpoint to use, without loading or running anything.
 
         Precedence: explicit `model` > explicit `task` > the vega lane (an image, a recording or a
-        clip; a question with a fitted head; a state past `vega_over_tokens`) > detected workflow
-        (opt-in) > explicit `lang` > `lang_guess` > detected script/language > default.
+        clip; a question with a head fitted on the resident vega agent, or of a workflow whose
+        shipped heads `laya.fitted.sends_to_vega`; a state past `vega_over_tokens`) > detected
+        workflow (opt-in) > every other text state when `vega_default` is on > explicit `lang` >
+        `lang_guess` > detected script/language > default.
 
         `media` names the kind of non-text input the caller passed ("image", "audio" or "video");
-        `allow_vega=False` keeps a decision on the encoders, which is what `predict_batch` does,
-        because a batch shares one forward pass on one checkpoint.
+        `allow_vega=False` keeps a decision on the encoders. `route_batch` passes it unless
+        `_batch_allows_vega` says otherwise, because a batch shares forward passes on one
+        checkpoint per group.
 
         `lang_guess` is an opt-in hint -- a language code or a callable taking the state --
         checked after an explicit `lang` and before the built-in detection. It only answers
@@ -1360,16 +1496,16 @@ class Router(HookRegistry):
         which lets a language-identification model abstain. Pass one here, or set
         `Router(lang_guess=...)` to apply it to every request.
         """
-        # `.get`, not `[]`: a concurrent `unregister` can remove the name between `resolve` and this
-        # lookup, and the decision then reports no repo rather than raising.
+        # `_repo_for`, which reads vega's own spec for the vega lane and tolerates a concurrent
+        # `unregister` between `resolve` and the lookup; see there.
         if model is not None:
             key = self.resolve(model)
-            return RouteDecision(model=key, repo=_repo_str(self.models.get(key)), reason="explicit model=%r" % model,
+            return RouteDecision(model=key, repo=self._repo_for(key), reason="explicit model=%r" % model,
                                  detection=None, workflow=None)
 
         if task is not None:
             key = self.resolve("typed-decisions" if str(task).lower().replace("-", "_") == "typed_decisions" else task)
-            return RouteDecision(model=key, repo=_repo_str(self.models.get(key)), reason="explicit task=%r" % task,
+            return RouteDecision(model=key, repo=self._repo_for(key), reason="explicit task=%r" % task,
                                  detection=None, workflow=None)
 
         vega_on = allow_vega and self.vega_enabled
@@ -1382,7 +1518,8 @@ class Router(HookRegistry):
                                  reason="%s input: the encoders have no vision or speech path" % media,
                                  detection=None, workflow=None)
         if vega_on:
-            fitted = sorted(q for q in (questions or {}) if q in self._vega_heads())
+            fitted = sorted(set(q for q in (questions or {}) if q in self._vega_heads())
+                            | self._fitted_questions(questions))
             if fitted:
                 return RouteDecision(model=VEGA_MODEL, repo=self._vega_repo(),
                                      reason="vega has fitted heads for %s" % ", ".join(fitted),
@@ -1398,6 +1535,12 @@ class Router(HookRegistry):
         if workflow and self.auto_task_detection:
             return RouteDecision(model="typed-decisions", repo=_repo_str(self.models["typed-decisions"]),
                                  reason="question ids match the %r typed-decisions workflow" % workflow,
+                                 detection=None, workflow=workflow)
+
+        if vega_on and getattr(self, "vega_default", False):
+            return RouteDecision(model=VEGA_MODEL, repo=self._vega_repo(),
+                                 reason="vega_default is on, so vega reads all text; an encoder "
+                                        "answers only when named with model= or task=",
                                  detection=None, workflow=workflow)
 
         if lang is not None:
@@ -1483,8 +1626,10 @@ class Router(HookRegistry):
         """Route, then answer every question in one forward pass on the chosen checkpoint.
 
         `image`, `audio` or `video` in place of `state` route to the vega lane, which is the only
-        checkpoint that can read them; so does a state past `vega_over_tokens` and a question the
-        vega agent has a fitted head for. Everything else routes exactly as before.
+        checkpoint that can read them; so does a state past `vega_over_tokens`, a question the
+        vega agent has a fitted head for, a question of a workflow whose shipped heads
+        `laya.fitted.sends_to_vega`, and all text when the Router has `vega_default=True`.
+        Everything else goes to the encoders.
 
         The result is the usual `system_one` payload plus a `routing` key recording the decision.
         Router-level `on_predict_start` / `on_predict_end` hooks wrap the whole route+infer call
@@ -1521,6 +1666,14 @@ class Router(HookRegistry):
         scan = _SCAN.get()
         if scan is not None:
             _SCAN.set(None)
+
+        def notify_error(exc):
+            ctx.error = exc
+            try:
+                dispatch(active, "on_error", ctx, raise_errors=raise_errors, lock=self._hooks_lock, timeout=timeout)
+            except BaseException as hook_exc:
+                exc.__context__ = hook_exc
+
         try:
             # Per-call hooks apply to the whole call, including on_route inside route().
             decision = self.route(state, questions, model=model, task=task, lang=lang,
@@ -1563,14 +1716,21 @@ class Router(HookRegistry):
                             result = agent.predict(ctx.states[0], ctx.questions, lang=effective_lang,
                                                    image=image, audio=audio, video=video, **overrides)
                         else:
-                            try:
+                            # `lang` is passed only to a `system_one` whose signature takes it, the
+                            # way `_ScanLong.run` decides it for `predict_long`. This used to retry
+                            # on a `TypeError` whose text mentioned `lang`, and matching the text
+                            # cannot tell `system_one` refusing the keyword from an inner helper
+                            # deeper inside it refusing one: measured, an agent whose helper raised
+                            # `_inner() got an unexpected keyword argument 'lang'` was called twice
+                            # and reported the second call's error, and one that only reached the
+                            # helper when `lang` was set answered the retry with the caller's
+                            # language silently dropped. Nothing is caught now, so the agent's own
+                            # error is the caller's to see.
+                            if _takes_lang(agent.system_one):
                                 result = agent.system_one(ctx.states[0], ctx.questions,
                                                           lang=effective_lang, **overrides)
-                            except TypeError as e:
-                                if "unexpected keyword argument 'lang'" in str(e):
-                                    result = agent.system_one(ctx.states[0], ctx.questions, **overrides)
-                                else:
-                                    raise
+                            else:
+                                result = agent.system_one(ctx.states[0], ctx.questions, **overrides)
                 finally:
                     _SKIP_DEFAULTS.reset(skip)
                 if scan is not None:
@@ -1588,24 +1748,32 @@ class Router(HookRegistry):
                     if isinstance(result, dict):
                         result.setdefault("routing", dict(decision))
         except BaseException as exc:
-            ctx.error = exc
-            try:
-                dispatch(active, "on_error", ctx, raise_errors=raise_errors, lock=self._hooks_lock, timeout=timeout)
-            except BaseException as hook_exc:
-                exc.__context__ = hook_exc
+            notify_error(exc)
             raise
         finally:
             ctx.elapsed_ms = (time.perf_counter() - ctx.started_at) * 1000.0
-            if ctx.results is not None:
-                ctx.usage = aggregate_usage(ctx.results)
-                apply_confidence_gate(ctx.results, mc)
             try:
-                dispatch(active, "on_predict_end", ctx, raise_errors=raise_errors, lock=self._hooks_lock, timeout=timeout)
-            except BaseException as hook_exc:
-                if ctx.error is not None:
-                    ctx.error.__context__ = hook_exc
-                else:
+                if ctx.results is not None:
+                    ctx.usage = aggregate_usage(ctx.results)
+                    apply_confidence_gate(ctx.results, mc)
+            except BaseException as exc:
+                if ctx.error is None:
+                    notify_error(exc)
                     raise
+                # A secondary result error must not replace the prediction failure.
+                if exc is not ctx.error:
+                    if exc.__context__ is ctx.error:
+                        exc.__context__ = None
+                    ctx.error.__context__ = exc
+            finally:
+                try:
+                    dispatch(active, "on_predict_end", ctx, raise_errors=raise_errors,
+                             lock=self._hooks_lock, timeout=timeout)
+                except BaseException as hook_exc:
+                    if ctx.error is not None:
+                        ctx.error.__context__ = hook_exc
+                    else:
+                        raise
         return ctx.results[0]
 
     def predict_long(self, state: Union[str, dict, list], questions: Dict[str, Any],
@@ -1775,7 +1943,7 @@ class Router(HookRegistry):
                         hooks=hooks,
                         hooks_raise=hooks_raise,
                         hooks_timeout=hooks_timeout,
-                        allow_vega=False,
+                        allow_vega=self._batch_allows_vega(questions),
                         **({"explain": True} if explain else {}),
                     )
                 )
@@ -1788,7 +1956,7 @@ class Router(HookRegistry):
                         task=request.get("task"),
                         lang=request.get("lang"),
                         lang_guess=request.get("lang_guess"),
-                        allow_vega=False,
+                        allow_vega=self._batch_allows_vega(questions),
                         **({"explain": True} if explain else {}),
                     )
                 )
@@ -1800,7 +1968,7 @@ class Router(HookRegistry):
                     task=request.get("task"),
                     lang=request.get("lang"),
                     lang_guess=request.get("lang_guess"),
-                    allow_vega=False,
+                    allow_vega=self._batch_allows_vega(questions),
                     **({"explain": True} if explain else {}),
                 )
                 ctx = PredictContext(
@@ -1992,34 +2160,29 @@ class Router(HookRegistry):
                 for group in question_groups:
                     items = group["items"]
                     batch_kwargs = dict(group["overrides"])
-                    if group["lang"] is not None:
+                    # Each optional argument is passed only when on and only to a `predict_batch`
+                    # whose signature takes it -- agents attached via `attach()` may predate either
+                    # knob (#294) -- which is how `_ScanLong.run` decides it for `predict_long`.
+                    # This used to pass both and strip whichever one a `TypeError`'s text named,
+                    # and matching the text cannot tell `predict_batch` refusing the keyword from
+                    # an inner helper deeper inside it refusing one: measured, an agent whose
+                    # helper raised `_inner() got an unexpected keyword argument 'lang'` ran the
+                    # whole batch twice and reported the second run's error, and one that only
+                    # reached the helper when `lang` was set answered the retry with the requests'
+                    # language silently dropped. Nothing is caught now, so the agent's own error is
+                    # the caller's to see.
+                    if group["lang"] is not None and _takes_kwarg(agent.predict_batch, "lang"):
                         batch_kwargs["lang"] = group["lang"]
-                    if sort_by_length:
-                        # Passed only when on, as the token-budget overrides are: agents attached
-                        # via `attach()` may predate the knob (#294).
+                    if sort_by_length and _takes_kwarg(agent.predict_batch, "sort_by_length"):
                         batch_kwargs["sort_by_length"] = True
                     skip = _SKIP_DEFAULTS.set(True)
                     try:
-                        while True:
-                            try:
-                                batch_results = agent.predict_batch(
-                                    [ctx.states[0] for _, ctx in items],
-                                    group["questions"],
-                                    batch_size=batch_size,
-                                    **batch_kwargs,
-                                )
-                                break
-                            except TypeError as e:
-                                # An older agent may predate both optional arguments. Remove
-                                # only the one it refused, preserving any supported argument;
-                                # each removal bounds the retry to at most two extra calls.
-                                for kwarg in ("lang", "sort_by_length"):
-                                    if kwarg in batch_kwargs and \
-                                            "unexpected keyword argument '%s'" % kwarg in str(e):
-                                        batch_kwargs.pop(kwarg)
-                                        break
-                                else:
-                                    raise
+                        batch_results = agent.predict_batch(
+                            [ctx.states[0] for _, ctx in items],
+                            group["questions"],
+                            batch_size=batch_size,
+                            **batch_kwargs,
+                        )
                     finally:
                         _SKIP_DEFAULTS.reset(skip)
 

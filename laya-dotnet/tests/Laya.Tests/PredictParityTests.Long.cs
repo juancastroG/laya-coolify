@@ -10,6 +10,7 @@ public sealed partial class PredictParityTests
         where GoldenData.For(checkpoint).Available
         from info in GoldenData.For(checkpoint).Index.Where(i => i.Kind == "long" && !i.ExpectsError)
         from split in TestArtifacts.ParitySplitFlags
+        where !split || SplitLayoutSubset.Contains(info) // the split layout replays only the subset
         select new object[] { checkpoint, info, split };
 
     public static IEnumerable<object[]> LongErrorCases() =>
@@ -20,6 +21,7 @@ public sealed partial class PredictParityTests
 
     [Theory]
     [Trait(TestArtifacts.LayoutTrait, TestArtifacts.AnyLayout)]
+    [Trait(TestArtifacts.FamilyTrait, TestArtifacts.LongFamily)]
     [MemberData(nameof(LongSuccessCases))]
     public void ReproducesLongPredictions(LayaCheckpoint checkpoint, GoldenCaseInfo info, bool split)
     {

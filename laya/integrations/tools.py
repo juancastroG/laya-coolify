@@ -29,7 +29,7 @@ from ._controls import hook_kwargs as _hook_kwargs
 from ._controls import predict_kwargs as _predict_kwargs
 from ._controls import reject_remote_hooks as _reject_remote_hooks
 from ._errors import LayaLowConfidenceError
-from ..confidence import _gate_confidence, check_min_confidence
+from ..confidence import _gate_confidence, check_min_confidence, resolve_min_confidence
 
 
 def _gated_confidence(answer: Dict[str, Any]) -> Optional[float]:
@@ -274,9 +274,8 @@ class LayaToolSelector:
             if (
                 isinstance(confidence_threshold, bool)
                 or not isinstance(confidence_threshold, (int, float))
+                or not (0.0 <= confidence_threshold <= 1.0)
                 or not math.isfinite(confidence_threshold)
-                or confidence_threshold < 0.0
-                or confidence_threshold > 1.0
             ):
                 raise ValueError(
                     f"confidence_threshold must be a float in [0.0, 1.0], got {confidence_threshold!r}"
@@ -395,8 +394,9 @@ class LayaToolSelector:
         # would then raise a raw ValueError/TypeError here, after the malformed-response guards
         # above, defeating the same fallback_tool path that absorbs a malformed `answers` block.
         # A boolean is refused explicitly because bool is a subclass of int, so float(True) would
-        # silently read as 1.0. Anything unparsable fails closed like those guards. Numeric strings
-        # keep their existing acceptance.
+        # silently read as 1.0. Anything unparsable fails closed like those guards, as does a JSON
+        # integer too wide for float() or a non-finite value such as 1e999. Numeric strings keep
+        # their existing acceptance.
         probabilities: Dict[str, float] = {}
         bad_prob = False
         if isinstance(raw_probs, dict):
@@ -406,7 +406,10 @@ class LayaToolSelector:
                     break
                 try:
                     value = float(prob)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
+                    bad_prob = True
+                    break
+                if not math.isfinite(value):
                     bad_prob = True
                     break
                 if k in lookup:
@@ -435,6 +438,11 @@ class LayaToolSelector:
 
         # Check confidence gating: unusable, missing, or NaN confidence fails closed
         threshold = self.confidence_threshold if self.confidence_threshold is not None else self.min_confidence
+        # `min_confidence` may be a per-bucket map (#394), which `check_min_confidence` accepts in
+        # `__init__`. Compare against the threshold this answer's bucket is gated at, the way
+        # `flag_low_confidence` does, rather than against the dict itself.
+        if isinstance(threshold, dict):
+            threshold = resolve_min_confidence(answer, threshold)
         is_low_confidence = (
             bool(answer.get("low_confidence"))
             or conf is None

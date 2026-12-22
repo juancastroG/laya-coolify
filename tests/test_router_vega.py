@@ -1,5 +1,7 @@
 """The vega lane on `laya.Router`: media, long states and fitted heads go to vega; everything the
-encoders can read keeps going to the encoders exactly as before 0.4.25.
+encoders can read keeps going to the encoders as before 0.4.25, unless the Router is built with
+`vega_default=True` (or `LAYA_VEGA_DEFAULT=1`), which sends all text to vega. The three workflows
+whose shipped heads send a call to vega are tested in tests/test_fitted.py.
 
 Weight-free: a stub stands in for `laya.Agent(vegaml=True)`, so the decisions are tested, not
 the engine. The lane is off when vegaml is absent and `vega` is left at "auto", which is what
@@ -98,6 +100,41 @@ def test_an_attached_vega_agent_turns_the_lane_on_and_routes_what_the_encoders_c
     assert r.route(ENGLISH, {"dept": Q["dept"]}, model="vega").model == VEGA_MODEL
 
 
+def test_eviction_keeps_the_attached_agents_fitted_route(monkeypatch):
+    stub = _StubVega(heads=("urgent",))
+    r = Router(vega=stub, max_loaded=1, vega_default=False)
+    monkeypatch.setattr("laya.agent.Agent", lambda *args, **kwargs: object())
+    assert r.route(ENGLISH, Q).model == VEGA_MODEL
+    r.load("english")
+    assert r.loaded == ["english"]
+    assert r.route(ENGLISH, Q).model == VEGA_MODEL
+    assert r.route(ENGLISH, Q, model="english").model == "english"
+    assert r.route(ENGLISH, {"dept": Q["dept"]}).model == "english"
+    assert r.loaded == ["english"], "routing must not reload or evict anything"
+    assert r.predict(ENGLISH, Q)["routing"]["model"] == VEGA_MODEL
+    assert r.loaded == [VEGA_MODEL] and len(stub.calls) == 1
+
+
+def test_attached_workflow_routes_survive_unload_for_single_and_batch(monkeypatch):
+    from laya import fitted
+
+    monkeypatch.delenv("LAYA_VEGA_DEFAULT", raising=False)
+    stub = _StubVega()
+    stub.fitted_routes = fitted.match
+    r = Router(vega=stub)
+    sheet = fitted.questions("tool-calling")
+    request = {"state": ENGLISH, "questions": sheet}
+    assert r.route_batch([request])[0].model == VEGA_MODEL
+    r.unload(VEGA_MODEL)
+    assert r.route(ENGLISH, sheet).model == VEGA_MODEL
+    assert r.route_batch([request])[0].model == VEGA_MODEL
+    assert r.loaded == []
+    # A resident replacement has its own policy. The constructor agent is the reload source.
+    r.attach(VEGA_MODEL, _StubVega())
+    assert r.route(ENGLISH, sheet).model == "english"
+    assert r.route_batch([request])[0].model == "english"
+
+
 def test_predict_hands_media_and_long_states_to_vega_and_stamps_the_routing():
     stub = _StubVega()
     r = Router(vega=stub)
@@ -148,6 +185,97 @@ def test_auto_turns_the_lane_on_when_vegaml_is_present_without_importing_it():
     assert ("vegaml" in sys.modules) == before, "building a Router must not import vegaml"
     assert r.route(ENGLISH, {"dept": Q["dept"]}).model == "english"
     assert r.route(LONG, {"dept": Q["dept"]}).model == VEGA_MODEL
+
+
+def test_an_explicit_vega_decision_reports_the_reader_the_automatic_one_does():
+    # `_route`'s explicit `model=`/`task=` branches looked the repo up in `self.models`, which
+    # holds the encoder checkpoints only -- the vega lane is reached through `_vega_spec` and is
+    # deliberately not a checkpoint, as the test above pins. So the same Router answered two ways
+    # about the same reader. Measured on main, for `Router(vega="acme/reader")`:
+    #   explicit model='vega' -> repo=None            explicit task='vega' -> repo=None
+    #   automatic media       -> repo='acme/reader'
+    # A caller logging `decision["repo"]` to say which model answered got nothing back exactly
+    # when it had asked for vega by name.
+    for vega, repo in (("acme/reader", "acme/reader"), (_StubVega(), "stub/vega")):
+        r = Router(vega=vega)
+        automatic = r.route(None, Q, media="image")["repo"]
+        assert automatic == repo, "the automatic route already reported this"
+        assert r.route(ENGLISH, {"dept": Q["dept"]}, model="vega")["repo"] == repo
+        assert r.route(ENGLISH, {"dept": Q["dept"]}, task="vega")["repo"] == repo
+    # An encoder asked for by name is unchanged, and so is a name whose source was unregistered
+    # between `resolve` and the lookup (`_repo_for` reports no repo rather than raising).
+    r = Router(vega="acme/reader")
+    assert r.route(ENGLISH, Q, model="english")["repo"] == "convaiinnovations/laya"
+    assert r.route(ENGLISH, Q, task="typed_decisions")["repo"] == "convaiinnovations/laya/typed-decisions"
+    r.models["english"] = None
+    assert r.route(ENGLISH, Q, model="english")["repo"] is None
+
+
+# --------------------------------------------------------------- vega_default, three ways (0.6.0)
+@pytest.mark.parametrize("value, want", [(None, None), ("", None), ("  ", None), ("1", True), ("yes", True),
+                                         ("0", False), ("false", False), (" No ", False), ("OFF", False)])
+def test_laya_vega_default_sets_the_default_when_the_argument_is_left_out(monkeypatch, value, want):
+    if value is None:
+        monkeypatch.delenv("LAYA_VEGA_DEFAULT", raising=False)
+    else:
+        monkeypatch.setenv("LAYA_VEGA_DEFAULT", value)
+    stub = _StubVega()
+    assert Router(vega=stub).vega_default is want
+    assert Router(vega=stub).route(ENGLISH, {"dept": Q["dept"]}).model == (VEGA_MODEL if want else "english")
+    # the argument outranks the variable both ways
+    assert Router(vega=stub, vega_default=True).vega_default is True
+    assert Router(vega=stub, vega_default=False).vega_default is False
+
+
+def test_vega_default_true_sends_all_text_to_vega_and_says_why(monkeypatch):
+    monkeypatch.delenv("LAYA_VEGA_DEFAULT", raising=False)
+    r = Router(vega=_StubVega(), vega_default=True)
+    d = r.route(ENGLISH, {"dept": Q["dept"]})
+    assert d.model == VEGA_MODEL and "vega_default is on" in d.reason
+    assert r.route(ENGLISH, {"dept": Q["dept"]}, model="english").model == "english"
+    batch = r.route_batch([{"state": ENGLISH, "questions": {"dept": Q["dept"]}}])
+    assert [d.model for d in batch] == [VEGA_MODEL]
+    # without a lane there is nowhere to send it
+    assert Router(vega=False, vega_default=True).route(ENGLISH, {"dept": Q["dept"]}).model == "english"
+
+
+# ------------------------------------------------------------------------------- preload
+def _recording(router, built):
+    router.load = lambda name: built.append(name)
+    return router
+
+
+def test_preload_builds_the_encoders_unless_vega_reads_all_text(monkeypatch):
+    monkeypatch.delenv("LAYA_VEGA_DEFAULT", raising=False)
+    built = []
+    _recording(Router(vega="4b"), built).preload()
+    assert sorted(built) == ["english", "multilingual", "typed-decisions"]
+    built.clear()
+    _recording(Router(vega="4b", vega_default=True), built).preload()
+    assert built == [VEGA_MODEL]
+    built.clear()
+    _recording(Router(vega="4b", vega_default=True, auto_task_detection=True), built).preload()
+    assert built == [VEGA_MODEL, "typed-decisions"]
+    built.clear()
+    # an attached vega agent is resident already
+    _recording(Router(vega=_StubVega(), vega_default=True), built).preload()
+    assert built == []
+    # names given are built as given, vega among them
+    _recording(Router(vega="4b"), built).preload(["english", "vega"])
+    assert built == ["english", VEGA_MODEL]
+
+
+def test_the_mcp_server_preloads_what_routing_will_use(monkeypatch):
+    pytest.importorskip("mcp.server.mcpserver")
+    from laya.mcp import server
+
+    monkeypatch.delenv("LAYA_MODELS", raising=False)
+    monkeypatch.delenv("LAYA_VEGA_DEFAULT", raising=False)
+    assert server._preload_names(Router(vega=_StubVega())) == ["english", "multilingual"]
+    assert server._preload_names(Router(vega=_StubVega(), vega_default=True)) is None, \
+        "Router.preload names the lane"
+    monkeypatch.setenv("LAYA_MODELS", "english")
+    assert server._preload_names(Router(vega=_StubVega(), vega_default=True)) == ["english"]
 
 
 if __name__ == "__main__":

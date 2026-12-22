@@ -205,7 +205,19 @@ _STOP = {
            "ni", "dos", "tres", "fue", "fueron", "ser", "tiene", "tienen", "tengo", "puede",
            "pueden", "quiero", "necesito", "hemos", "han", "sobre", "entre", "cuando", "donde",
            "porque", "aunque", "también", "ya", "eso", "esto", "esa", "ese", "nada", "algo",
-           "aquí", "hoy", "gracias"},
+           "aquí", "hoy", "gracias",
+           # Unaccented counterparts, first-person modals, possessives and time/support function
+           # words symmetric with `pt`: ASCII-normalising ticket and telephony pipelines strip
+           # accents, leaving short Spanish messages undecided and letting English templates
+           # outvote them in mixed states. `dime`, `favor`, `sin` and `solo` stay out (English
+           # words); `estamos`, `aqui` and `diga` stay out so they do not steal Portuguese hits.
+           "puedo", "puedes", "pueda", "estoy", "estan", "están", "mis", "tus",
+           "nuestro", "nuestra", "hago", "hace", "hacer", "despues", "después",
+           "todavia", "todavía", "tambien", "ahora", "ayer", "siempre", "hasta", "desde",
+           "alguien", "nadie", "ninguna", "entonces", "nosotros", "ustedes", "usted",
+           "quien", "quién", "quienes", "cual", "cuál", "cuales", "cuáles",
+           "cuándo", "dónde", "cómo", "hola", "buenas", "tardes", "quisiera", "pues",
+           "luego", "otra", "tienes", "sabes"},
     "pt": {"os", "as", "que", "em", "um", "uma", "para", "com", "não", "é", "se", "do", "da",
            "dos", "das", "mas", "são", "está", "este", "esta", "muito", "pelo", "pela",
            # `no` is Portuguese too, and among the most frequent words it has; it is also one of the
@@ -227,14 +239,19 @@ _STOP = {
            # the words a ticket keeps once the jargon is English ("Deu erro 500 no endpoint de login
            # depois do update"): time and person words plus the past tenses a bug report is told in
            "depois", "antes", "então", "entao", "ninguém", "ninguem", "alguém", "alguem", "nenhum",
-           "nenhuma", "estava", "ficou", "fiz", "deu"},
+           "nenhuma", "estava", "ficou", "fiz", "deu",
+           # Common closed-class verbs, pronouns and interrogatives (with unaccented pairs) that
+           # short Portuguese tickets lean on (`como faco para reembolsar?`, `qual o prazo...`).
+           "faço", "faco", "fazer", "faz", "eles", "elas", "nós", "estao", "estão",
+           "qual", "quais", "quem", "outra", "outros", "outras", "precisa",
+           "amanha", "amanhã"},
     "it": {"il", "lo", "gli", "che", "di", "per", "con", "non", "è", "si", "del", "della", "sono",
            "questo", "questa", "anche", "come", "più", "sono", "nella", "alla",
            "la", "le", "un", "uno", "una", "e", "ed", "o", "da", "su", "tra", "fra", "mi",
            "ci", "ne", "ho", "hai", "ha", "abbiamo", "avete", "hanno", "era", "stato", "stata",
            "devo", "deve", "devono", "voglio", "vorrei", "mio", "mia", "tuo", "sua", "quando",
            "dove", "perche", "molto", "poco", "sempre", "mai", "già", "ancora", "adesso", "oggi",
-           "ieri", "grazie", "ciao", "scusa",
+           "ieri", "grazie", "ciao", "scusa", "qual",
            # the articulated prepositions: Italian-only words, which is what lets a state made of
            # shared articles (`la fattura`) still name the language rather than stay undecided
            "nel", "nell", "negli", "sul", "sulla", "sulle", "dal", "dalla", "dallo", "dagli", "dei",
@@ -470,8 +487,11 @@ def _script_counts(text: str) -> Dict[str, int]:
         else:
             # An alphabetic character no range claims used to be counted nowhere, so text
             # written only in an unlisted script produced a total of 0 and was reported as
-            # "unknown" -- and `analyse` treats "unknown" as English, sending it to the
-            # checkpoint that has no tokens for it. 68% of Unicode's alphabetic codepoints
+            # "unknown" -- and `analyse` treats "unknown" as English, while
+            # `laya/router.py::Router._route` answers "unknown" with `self.default`, so the
+            # checkpoint such text reached was whichever one the caller had defaulted to:
+            # `multilingual` as shipped, the one with no tokens for it under
+            # `default="english"`. 68% of Unicode's alphabetic codepoints
             # are outside _SCRIPT_RANGES (the CJK extensions, kana supplements, bopomofo,
             # halfwidth katakana, and dozens of smaller scripts), so enumerating them all is
             # not maintainable. Counting the remainder under "other" keeps them visible and
@@ -665,10 +685,11 @@ def _latin_profile(text: str, diagnostic=None) -> Dict[str, object]:
 def guess_latin_language(text: str) -> Optional[str]:
     """Best-effort language code for Latin-script text, or None when undecided.
 
-    Scores function-word hits per language and requires the winner to beat English by a margin and
-    to have matched at least one word of its own, so ordinary English is never misrouted and a
-    word of several languages at once names none of them. Short inputs usually return None on
-    purpose.
+    Scores function-word hits per language and requires the winner to beat English by two hits --
+    or only to tie it, when the text already looks non-English or carries the short Swedish phrase
+    that is named by rule -- and to have matched at least one word of its own, so ordinary English
+    is never misrouted and a word of several languages at once names none of them. Short inputs
+    usually return None on purpose.
     """
     return latin_profile(text)["language"]
 
@@ -1004,7 +1025,8 @@ def analyse(state: Union[str, bytes, Mapping, list, None], *, explain: bool = Fa
     """Full detection result for a state.
 
     Returns `script`, `script_profile`, `language` (best effort, may be None),
-    `is_english`, `non_latin_fraction` and `mixed_segment`. `mixed_segment` names the line or field
+    `is_english`, `language_undecided`, `diacritic_rate`, `non_latin_fraction` and `mixed_segment`.
+    `mixed_segment` names the line or field
     the segment scan itself singled out, else None: a state flipped non-English by the per-value
     read below is reported with `mixed_segment` still None, because that read keeps the offending
     value in its own local and never writes it back.

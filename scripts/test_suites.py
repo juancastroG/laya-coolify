@@ -95,6 +95,7 @@ SCRIPT_SUITES = [
     "tests/test_mcp.py",
     "tests/test_mcp_device.py",
     "tests/test_langchain.py",
+    "tests/test_langchain_native_policy.py",
     "tests/test_agno.py",
     "tests/test_portability.py",
     "tests/test_guard_document_781.py",
@@ -132,6 +133,7 @@ PYTEST_SUITES = [
     "tests/test_vega.py",
     "tests/test_router_vega.py",
     "tests/test_policy.py",
+    "tests/test_fitted.py",
 ]
 
 

@@ -27,9 +27,12 @@ Usage:
 """
 
 import argparse
+import copy
+import hashlib
 import json
 import os
 import sys
+import warnings
 
 import numpy as np
 import onnxruntime as ort
@@ -49,6 +52,10 @@ from golden_cases import (  # noqa: E402
     CALIBRATION_CASES,
     CALIBRATION_LONG_CASES,
     CASES,
+    DECIDE_BATCH_CASES,
+    DECIDE_BATCH_ERROR_CASES,
+    DECIDE_CASES,
+    DECIDE_ERROR_CASES,
     ERROR_CASES,
     LANG_BATCH_CASES,
     LANG_BATCH_ERROR_CASES,
@@ -58,12 +65,28 @@ from golden_cases import (  # noqa: E402
     LONG_ERROR_CASES,
     MIN_CONFIDENCE_CASES,
     MIN_CONFIDENCE_ERROR_CASES,
+    NOUL_LABELS_BATCH_CASES,
+    NOUL_LABELS_BATCH_ERROR_CASES,
+    NOUL_LABELS_CASES,
+    NOUL_LABELS_ERROR_CASES,
+    NOUL_LABELS_LONG_CASES,
+    NOUL_LABELS_LONG_ERROR_CASES,
+    OPTION_ORDER_BATCH_CASES,
+    OPTION_ORDER_BATCH_ERROR_CASES,
+    OPTION_ORDER_CASES,
+    OPTION_ORDER_ERROR_CASES,
+    OPTION_ORDER_LONG_CASES,
+    OPTION_ORDER_LONG_ERROR_CASES,
+    OPTION_ORDER_SHORTLIST_CASES,
     SHORTLIST_E2E_CASES,
+    TOURNAMENT_CASES,
+    TOURNAMENT_ERROR_CASES,
 )
 
 import hashing_embedder  # noqa: E402
 
 from laya.agent import Agent, _fix_tokenizer_config  # noqa: E402
+from laya.structured import DecisionResult, SchemaError  # noqa: E402
 from laya.common import (  # noqa: E402
     QTYPES,
     build_sequence,
@@ -87,6 +110,25 @@ CHECKPOINTS = {
     "multilingual": "multilingual",
     "typed-decisions": "typed-decisions",
 }
+
+# Case families, selectable with --family. `batch` and `long` are the SUCCESS cases that replay
+# predict_batch / predict_long, the two slow replays; `standard` is everything else, every error
+# case included (batch and long errors are refused before any forward pass, so they are cheap).
+# `router` records only the 2 sample_app cases read by RouterEndToEndTests.
+FAMILIES = ("standard", "batch", "long")
+SELECTABLE_FAMILIES = FAMILIES + ("router",)
+ROUTER_CASE_NAMES = frozenset({"sample_app_english", "sample_app_hindi"})
+
+
+def parse_families(values):
+    """The families to record, in canonical order: `values` (repeated --family), else all of them."""
+    if not values:
+        return FAMILIES
+    unknown = [v for v in values if v not in SELECTABLE_FAMILIES]
+    if unknown:
+        raise SystemExit("unknown --family %s; choose from %s" % (
+            ", ".join(map(repr, unknown)), ", ".join(SELECTABLE_FAMILIES)))
+    return tuple(f for f in SELECTABLE_FAMILIES if f in values)
 
 # Strings the C# tokenizer must encode identically with add_special_tokens=False. Anything
 # that diverges here shifts every marker position downstream, so this probe is the cheapest
@@ -179,6 +221,46 @@ JSON_PROBE = [
 ]
 
 
+class MemoizedSession:
+    """Caches exact-input ORT runs within one checkpoint recording.
+
+    Many cases (min_confidence, lang_temperatures, calibration, batch_size normalisation, decide)
+    feed identical tensors to the graph and differ only in post-processing. Returning fresh copies
+    for byte-identical feeds gives bit-identical goldens while skipping duplicate forward passes.
+    """
+
+    def __init__(self, session: ort.InferenceSession):
+        self._session = session
+        self._cache = {}
+        self.runs = 0
+        self.hits = 0
+
+    def get_inputs(self):
+        return self._session.get_inputs()
+
+    def get_outputs(self):
+        return self._session.get_outputs()
+
+    def run(self, output_names, input_feed, run_options=None):
+        h = hashlib.sha256()
+        h.update(repr(output_names).encode("utf-8"))
+        for name in sorted(input_feed):
+            arr = np.ascontiguousarray(input_feed[name])
+            h.update(name.encode("utf-8"))
+            h.update(str(arr.shape).encode("utf-8"))
+            h.update(arr.dtype.str.encode("utf-8"))
+            h.update(arr.tobytes())
+        key = h.digest()
+        hit = self._cache.get(key)
+        if hit is not None:
+            self.hits += 1
+            return [a.copy() for a in hit]
+        out = self._session.run(output_names, input_feed, run_options)
+        self.runs += 1
+        self._cache[key] = [a.copy() for a in out]
+        return out
+
+
 class OnnxForward:
     """Stands in for `DecisionModel.forward`, backed by the exported graph.
 
@@ -238,11 +320,11 @@ def build_agent(onnx_dir: str):
         cfg = json.load(f)
 
     tok = AutoTokenizer.from_pretrained(os.path.join(onnx_dir, "tokenizer"))
-    sess = ort.InferenceSession(
+    sess = MemoizedSession(ort.InferenceSession(
         os.path.join(onnx_dir, "model.onnx"),
         sess_options=ort.SessionOptions(),
         providers=["CPUExecutionProvider"],
-    )
+    ))
 
     agent = Agent.__new__(Agent)
     agent.cfg = cfg
@@ -340,19 +422,24 @@ def describe_questions(agent: Agent, state, questions: dict, options: dict = Non
     out = []
     for qid, qdef in questions.items():
         q = Agent._to_internal(qdef)
-        seq, markers = build_sequence(agent.tok, state, q, max_len, head_max_len)
-        out.append(
-            {
-                "id": qid,
-                "type": q["t"],
-                "qtype": QTYPES[q["t"]],
-                "instructions": q["ins"],
-                "head_text": "%s question: %s" % (q["t"], str(q["ins"]).replace(mask_tok, " ")),
-                "options": render_options(q),
-                "input_ids": [int(i) for i in seq],
-                "markers": [int(m) for m in markers],
-            }
-        )
+        # `system_one` builds with the question's own order (agent.py:1159), so the recorded ids and
+        # markers are in slot order; `options` stays in option order, as `render_options` returns it.
+        seq, markers = build_sequence(agent.tok, state, q, max_len, head_max_len,
+                                      option_order=q.get("option_order"))
+        rec = {
+            "id": qid,
+            "type": q["t"],
+            "qtype": QTYPES[q["t"]],
+            "instructions": q["ins"],
+            "head_text": "%s question: %s" % (q["t"], str(q["ins"]).replace(mask_tok, " ")),
+            "options": render_options(q),
+            "input_ids": [int(i) for i in seq],
+            "markers": [int(m) for m in markers],
+        }
+        # Only when the question has one, so every earlier golden stays byte-identical.
+        if q.get("option_order") is not None:
+            rec["option_order"] = q["option_order"]
+        out.append(rec)
     return out
 
 
@@ -414,6 +501,8 @@ def record_shortlist_case(agent: Agent, case: dict) -> dict:
         if meta is not None and not meta["passthrough"]:
             updated = dict(qdef)
             updated["criteria"] = _subset_criteria(qdef["criteria"], meta["labels"])
+            # predict_shortlist drops an order the narrowed labels no longer fit (shortlist.py:425).
+            updated.pop("option_order", None)
             reduced[qid] = updated
         else:
             reduced[qid] = qdef
@@ -440,6 +529,83 @@ def record_shortlist_case(agent: Agent, case: dict) -> dict:
         "act_logits": last["act_logits"].tolist(),
         "result": result,
     }
+
+
+class TournamentRecorder:
+    """The agent behind `predict_tournament`, recording every call it receives.
+
+    `predict_tournament` calls `agent.predict` (or `system_one`) once per elimination round and once for the
+    final, forwarding its `**predict_kwargs`. This wrapper answers each call with the genuine
+    `Agent.system_one` and keeps what the call was asked (a deep copy: the module builds fresh dicts per
+    call, but the record must not alias them), the options it carried, the choice it gave each question and
+    its usage, so a port can be checked call by call and not only on the final result.
+    """
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.calls = []
+
+    def predict(self, state, questions, **kwargs):
+        asked = copy.deepcopy(questions)
+        result = self.agent.system_one(state, questions, **kwargs)
+        self.calls.append({
+            "questions": asked,
+            "options": dict(kwargs) if kwargs else None,
+            "choices": {qid: a["choice"] for qid, a in result["answers"].items() if "choice" in a},
+            "usage": result["usage"],
+        })
+        return result
+
+
+def record_tournament_case(agent: Agent, case: dict) -> dict:
+    """`predict_tournament` (shortlist.py:139-227) end to end on the real checkpoint, with the options and
+    group size the case names. Records every call, the RuntimeWarnings it raised (as Python's own
+    `warnings` module saw them) and the result the caller gets."""
+    from laya.shortlist import predict_tournament
+
+    state, questions = case["state"], case["questions"]
+    options = case.get("options") or {}
+    kwargs = dict(options)
+    if "group_size" in case:
+        kwargs["group_size"] = case["group_size"]
+    recorder = TournamentRecorder(agent)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = predict_tournament(recorder, state, questions, **kwargs)
+    rec = {
+        "name": case["name"],
+        "state": state,
+        "serialized_state": serialize_state(state),
+        "questions": questions,
+    }
+    if "group_size" in case:
+        rec["group_size"] = case["group_size"]
+    if options:
+        rec["options"] = options
+    rec["calls"] = recorder.calls
+    rec["warnings"] = [{"category": w.category.__name__, "message": str(w.message)} for w in caught]
+    rec["result"] = result
+    return rec
+
+
+def record_tournament_error_case(agent: Agent, case: dict) -> dict:
+    from laya.shortlist import predict_tournament
+
+    recorder = TournamentRecorder(agent)
+    try:
+        predict_tournament(recorder, case["state"], case["questions"], group_size=case["group_size"])
+    except ValueError as e:
+        if recorder.calls:
+            raise SystemExit("case %r reached the model before raising" % case["name"])
+        return {
+            "name": case["name"],
+            "state": case["state"],
+            "questions": case["questions"],
+            "group_size": case["group_size"],
+            "error_type": "ValueError",
+            "error_message": str(e),
+        }
+    raise SystemExit("case %r was expected to raise ValueError but did not" % case["name"])
 
 
 def record_error_case(agent: Agent, case: dict) -> dict:
@@ -588,6 +754,59 @@ def record_batch_case(agent: Agent, case: dict, expects_error: bool = False) -> 
     return rec
 
 
+def decision_payload(item):
+    """A `decide` result as JSON: the values or raw answers as they are, a DecisionResult as its fields."""
+    if isinstance(item, DecisionResult):
+        return {"values": item.values, "confidence": item.confidence, "probabilities": item.probabilities,
+                "answer_confidence": item.answer_confidence, "answers": item.answers, "usage": item.usage}
+    return item
+
+
+def record_decide_case(agent: Agent, case: dict, expects_error: bool = False) -> dict:
+    """Run the genuine ONNXAgent.decide / decide_batch, sharing the already verified session/tokenizer.
+
+    A case with `states` is a batch (`decide_batch`), one with `state` a single decision.
+    """
+    from laya.onnx_agent import ONNXAgent
+
+    onnx = ONNXAgent.__new__(ONNXAgent)
+    onnx.cfg, onnx.tok, onnx.session = agent.cfg, agent.tok, agent.model.sess
+    onnx.temperature = agent.temperature
+    onnx.temperature_by_options = agent.temperature_by_options
+    onnx.hooks = []
+    onnx.model_id = "golden"
+    with_lang_temperatures(onnx, case)
+    with_calibration(onnx, case)
+    batch = "states" in case
+    options = case.get("options") or {}
+    rec = {"name": case["name"], "kind": "decide_batch" if batch else "decide",
+           "options": options, "details": bool(options.get("return_details"))}
+    rec["states" if batch else "state"] = case["states" if batch else "state"]
+    for key in ("schema", "questions"):
+        if key in case:
+            rec[key] = case[key]
+
+    def run():
+        kwargs = dict(options, questions=case.get("questions"))
+        if batch:
+            return onnx.decide_batch(case["states"], case.get("schema"), **kwargs)
+        return onnx.decide(case["state"], case.get("schema"), **kwargs)
+
+    if expects_error:
+        expected = {"TypeError": TypeError, "ValueError": ValueError, "SchemaError": SchemaError}[case["error_type"]]
+        try:
+            run()
+        except expected as e:
+            if type(e).__name__ != case["error_type"]:
+                raise
+            rec.update(error_type=case["error_type"], error_message=str(e))
+            return rec
+        raise SystemExit("decide case %r was expected to raise %s but did not" % (case["name"], case["error_type"]))
+    result = run()
+    rec["result"] = [decision_payload(r) for r in result] if batch else decision_payload(result)
+    return rec
+
+
 def dump(obj, path: str):
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(obj, f, ensure_ascii=False, indent=2, sort_keys=False)
@@ -595,13 +814,28 @@ def dump(obj, path: str):
     print("  wrote %-28s %8.1f KB" % (os.path.basename(path), os.path.getsize(path) / 1024.0))
 
 
-def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
+def drop_unrecorded_cases(out_dir: str, families) -> None:
+    """Before a filtered run, remove every case file and the index, so no case of a family that is
+    not recorded survives from an earlier (committed) copy and index.json lists what is on disk."""
+    if families == FAMILIES:
+        return
+    for name in os.listdir(out_dir):
+        if name.startswith("case_") and name.endswith(".json"):
+            os.remove(os.path.join(out_dir, name))
+    stale = os.path.join(out_dir, "index.json")
+    if os.path.exists(stale):
+        os.remove(stale)
+
+
+def run_checkpoint(onnx_dir: str, out_dir: str, families=None) -> int:
     """Generate and write golden data for one checkpoint. Returns 0 on success."""
     onnx_dir = os.path.abspath(onnx_dir)
     out_dir = os.path.abspath(out_dir)
     if not os.path.isdir(onnx_dir):
         raise SystemExit("no such ONNX directory: %s" % onnx_dir)
+    families = parse_families(families)
     os.makedirs(out_dir, exist_ok=True)
+    drop_unrecorded_cases(out_dir, families)
 
     print("loading %s" % onnx_dir)
     agent = build_agent(onnx_dir)
@@ -633,6 +867,8 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
         },
         "onnx_self_check": check,
     }
+    if families != FAMILIES:
+        meta["families"] = list(families)
     dump(meta, os.path.join(out_dir, "meta.json"))
 
     dump(
@@ -662,11 +898,26 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
     )
 
     index = []
+
+    def wanted_case(family, expects_error, name):
+        """Errors are always `standard`; success cases belong to their family, plus `router` subset."""
+        if expects_error:
+            return "standard" in families
+        if family in families:
+            return True
+        if "router" in families and name in ROUTER_CASE_NAMES:
+            return True
+        return False
+
     for case in CASES:
+        if not wanted_case("standard", False, case["name"]):
+            continue
         rec = record_case(agent, case)
         dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
         index.append({"name": case["name"], "file": "case_%s.json" % case["name"], "expects_error": False})
     for case in ERROR_CASES:
+        if not wanted_case("standard", True, case["name"]):
+            continue
         rec = record_error_case(agent, case)
         dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
         index.append({"name": case["name"], "file": "case_%s.json" % case["name"], "expects_error": True})
@@ -674,6 +925,8 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
     # Appended last, after every pre-existing case, so the index entries above keep their
     # exact prior order and index.json's diff is a pure append.
     for case in SHORTLIST_E2E_CASES:
+        if not wanted_case("standard", False, case["name"]):
+            continue
         rec = record_shortlist_case(agent, case)
         dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
         index.append({
@@ -683,6 +936,8 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
 
     for cases, expects_error in ((LONG_CASES, False), (LONG_ERROR_CASES, True)):
         for case in cases:
+            if not wanted_case("long", expects_error, case["name"]):
+                continue
             rec = record_long_case(agent, case, expects_error)
             dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
             index.append({
@@ -692,6 +947,8 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
 
     for cases, expects_error in ((BATCH_CASES, False), (BATCH_ERROR_CASES, True)):
         for case in cases:
+            if not wanted_case("batch", expects_error, case["name"]):
+                continue
             rec = record_batch_case(agent, case, expects_error)
             dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
             index.append({
@@ -703,6 +960,8 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
     # standard system_one cases whose recorded `options` the parity tests forward.
     for cases, expects_error in ((MIN_CONFIDENCE_CASES, False), (MIN_CONFIDENCE_ERROR_CASES, True)):
         for case in cases:
+            if not wanted_case("standard", expects_error, case["name"]):
+                continue
             rec = (record_error_case if expects_error else record_case)(agent, case)
             dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
             index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
@@ -713,17 +972,23 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
     # are forwarded by the parity tests), then the batch and long cases with their `kind`.
     for cases, expects_error in ((LANG_CASES, False), (BUDGET_CASES, False), (BUDGET_ERROR_CASES, True)):
         for case in cases:
+            if not wanted_case("standard", expects_error, case["name"]):
+                continue
             rec = (record_error_case if expects_error else record_case)(agent, case)
             dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
             index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
                           "expects_error": expects_error})
     for cases, expects_error in ((LANG_BATCH_CASES, False), (LANG_BATCH_ERROR_CASES, True)):
         for case in cases:
+            if not wanted_case("batch", expects_error, case["name"]):
+                continue
             rec = record_batch_case(agent, case, expects_error)
             dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
             index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
                           "expects_error": expects_error, "kind": "batch"})
     for case in LANG_LONG_CASES:
+        if not wanted_case("long", False, case["name"]):
+            continue
         rec = record_long_case(agent, case)
         dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
         index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
@@ -733,24 +998,126 @@ def run_checkpoint(onnx_dir: str, out_dir: str) -> int:
     # file reset by the next case; this puts the checkpoint's own temperatures back for whatever runs after.
     for cases, expects_error in ((CALIBRATION_CASES, False),):
         for case in cases:
+            if not wanted_case("standard", expects_error, case["name"]):
+                continue
             rec = (record_error_case if expects_error else record_case)(agent, case)
             dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
             index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
                           "expects_error": expects_error})
     for case in CALIBRATION_BATCH_CASES:
+        if not wanted_case("batch", False, case["name"]):
+            continue
         rec = record_batch_case(agent, case)
         dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
         index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
                       "expects_error": False, "kind": "batch"})
     for case in CALIBRATION_LONG_CASES:
+        if not wanted_case("long", False, case["name"]):
+            continue
         rec = record_long_case(agent, case)
         dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
         index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
                       "expects_error": False, "kind": "long"})
+    # Structured decisions (`decide`, `decide_batch`) through the real agent, appended last for the same reason.
+    # The `kind` is the record's own: decide or decide_batch.
+    for cases, expects_error in ((DECIDE_CASES, False), (DECIDE_ERROR_CASES, True),
+                                 (DECIDE_BATCH_CASES, False), (DECIDE_BATCH_ERROR_CASES, True)):
+        for case in cases:
+            if not wanted_case("standard", expects_error, case["name"]):
+                continue
+            rec = record_decide_case(agent, case, expects_error)
+            dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+            index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                          "expects_error": expects_error, "kind": rec["kind"]})
     with_calibration(agent, {})
 
+    # Question-level `option_order`, appended after everything above so index.json's diff stays a pure
+    # append. Same kinds as their plain counterparts, so the existing parity tests pick them up.
+    for case in OPTION_ORDER_CASES + OPTION_ORDER_ERROR_CASES:
+        expects_error = case in OPTION_ORDER_ERROR_CASES
+        if not wanted_case("standard", expects_error, case["name"]):
+            continue
+        rec = (record_error_case if expects_error else record_case)(agent, case)
+        dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+        index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                      "expects_error": expects_error})
+    for case in OPTION_ORDER_SHORTLIST_CASES:
+        if not wanted_case("standard", False, case["name"]):
+            continue
+        rec = record_shortlist_case(agent, case)
+        dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+        index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                      "expects_error": False, "kind": "shortlist"})
+    for cases, expects_error in ((OPTION_ORDER_LONG_CASES, False), (OPTION_ORDER_LONG_ERROR_CASES, True)):
+        for case in cases:
+            if not wanted_case("long", expects_error, case["name"]):
+                continue
+            rec = record_long_case(agent, case, expects_error)
+            dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+            index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                          "expects_error": expects_error, "kind": "long"})
+    for cases, expects_error in ((OPTION_ORDER_BATCH_CASES, False), (OPTION_ORDER_BATCH_ERROR_CASES, True)):
+        for case in cases:
+            if not wanted_case("batch", expects_error, case["name"]):
+                continue
+            rec = record_batch_case(agent, case, expects_error)
+            dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+            index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                          "expects_error": expects_error, "kind": "batch"})
+
+    # Custom noul `labels`, appended after the option_order cases for the same reason. `describe_questions`
+    # needs no change: `Agent._to_internal` copies `labels` into the internal question, and `render_options`
+    # and `build_sequence` read them from there, so `options` / `input_ids` / `markers` are the labelled text.
+    for case in NOUL_LABELS_CASES + NOUL_LABELS_ERROR_CASES:
+        expects_error = case in NOUL_LABELS_ERROR_CASES
+        if not wanted_case("standard", expects_error, case["name"]):
+            continue
+        rec = (record_error_case if expects_error else record_case)(agent, case)
+        dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+        index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                      "expects_error": expects_error})
+    for cases, expects_error in ((NOUL_LABELS_LONG_CASES, False), (NOUL_LABELS_LONG_ERROR_CASES, True)):
+        for case in cases:
+            if not wanted_case("long", expects_error, case["name"]):
+                continue
+            rec = record_long_case(agent, case, expects_error)
+            dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+            index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                          "expects_error": expects_error, "kind": "long"})
+    for cases, expects_error in ((NOUL_LABELS_BATCH_CASES, False), (NOUL_LABELS_BATCH_ERROR_CASES, True)):
+        for case in cases:
+            if not wanted_case("batch", expects_error, case["name"]):
+                continue
+            rec = record_batch_case(agent, case, expects_error)
+            dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+            index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                          "expects_error": expects_error, "kind": "batch"})
+
+    # predict_tournament, appended after the custom noul labels for the same reason (index.json stays a pure
+    # append). `kind: "tournament"` keeps the plain parity tests off them: `result` is the final call's, over
+    # finalists, and `calls` holds the rounds.
+    for case in TOURNAMENT_CASES:
+        if not wanted_case("standard", False, case["name"]):
+            continue
+        rec = record_tournament_case(agent, case)
+        dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+        index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                      "expects_error": False, "kind": "tournament"})
+    for case in TOURNAMENT_ERROR_CASES:
+        if not wanted_case("standard", True, case["name"]):
+            continue
+        rec = record_tournament_error_case(agent, case)
+        dump(rec, os.path.join(out_dir, "case_%s.json" % case["name"]))
+        index.append({"name": case["name"], "file": "case_%s.json" % case["name"],
+                      "expects_error": True, "kind": "tournament"})
+
     dump(index, os.path.join(out_dir, "index.json"))
-    print("done: %d cases -> %s" % (len(index), out_dir))
+
+    sess = getattr(getattr(agent, "model", None), "sess", None)
+    if sess is not None and hasattr(sess, "runs"):
+        print("done: %d cases (%d ORT runs, %d memo hits) -> %s" % (len(index), sess.runs, sess.hits, out_dir))
+    else:
+        print("done: %d cases -> %s" % (len(index), out_dir))
     return 0
 
 
@@ -780,7 +1147,20 @@ def main() -> int:
             "Pass 'all' to regenerate all three in sequence."
         ),
     )
+    ap.add_argument(
+        "--family",
+        action="append",
+        choices=list(SELECTABLE_FAMILIES),
+        default=None,
+        help=(
+            "Record only these families of cases (repeatable; default: all). batch and long are the "
+            "success cases that replay predict_batch / predict_long; standard is everything else, "
+            "every error case included; router records only the two sample_app cases. Case files of "
+            "unrecorded families are removed."
+        ),
+    )
     args = ap.parse_args()
+    families = parse_families(args.family)
 
     golden_root = os.path.join(REPO, "laya-dotnet", "tests", "Laya.Tests", "golden")
 
@@ -790,7 +1170,7 @@ def main() -> int:
             print("\n=== checkpoint: %s ===" % name)
             onnx_dir = args.onnx or os.path.join(REPO, "onnx", name)
             out_dir = args.out or os.path.join(golden_root, name)
-            run_checkpoint(onnx_dir, out_dir)
+            run_checkpoint(onnx_dir, out_dir, families)
         return 0
 
     if args.checkpoint is not None:
@@ -802,7 +1182,7 @@ def main() -> int:
         onnx_dir = args.onnx or os.path.join(REPO, "onnx", "multilingual")
         out_dir = args.out or os.path.join(golden_root, "multilingual")
 
-    return run_checkpoint(onnx_dir, out_dir)
+    return run_checkpoint(onnx_dir, out_dir, families)
 
 
 if __name__ == "__main__":

@@ -260,6 +260,80 @@
       ]
     },
     {
+      "case": "const-false-is-a-one-option-choice",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "off": {
+            "const": false
+          }
+        }
+      },
+      "questions": {
+        "off": {
+          "type": "choice",
+          "instructions": "What is `off`?",
+          "criteria": {
+            "false": null
+          }
+        }
+      },
+      "plan": [
+        {
+          "name": "off",
+          "kind": "choice",
+          "options": [
+            [
+              "false",
+              false
+            ]
+          ],
+          "minimum": null
+        }
+      ]
+    },
+    {
+      "case": "mixed-enum-labels-a-boolean-as-json",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "ans": {
+            "enum": [
+              true,
+              "maybe"
+            ]
+          }
+        }
+      },
+      "questions": {
+        "ans": {
+          "type": "choice",
+          "instructions": "What is `ans`?",
+          "criteria": {
+            "true": null,
+            "maybe": null
+          }
+        }
+      },
+      "plan": [
+        {
+          "name": "ans",
+          "kind": "choice",
+          "options": [
+            [
+              "true",
+              true
+            ],
+            [
+              "maybe",
+              "maybe"
+            ]
+          ],
+          "minimum": null
+        }
+      ]
+    },
+    {
       "case": "integer-is-a-score",
       "schema": {
         "type": "object",
@@ -419,6 +493,102 @@
           "kind": "score",
           "options": [],
           "minimum": 7
+        }
+      ]
+    },
+    {
+      "case": "score-with-bounds-beyond-uint64",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "huge": {
+            "type": "integer",
+            "minimum": 18446744073709551616,
+            "maximum": 18446744073709551618
+          }
+        }
+      },
+      "questions": {
+        "huge": {
+          "type": "score",
+          "instructions": "Score `huge` from 18446744073709551616 to 18446744073709551618",
+          "criteria": [
+            "18446744073709551616",
+            "18446744073709551617",
+            "18446744073709551618"
+          ]
+        }
+      },
+      "plan": [
+        {
+          "name": "huge",
+          "kind": "score",
+          "options": [],
+          "minimum": 18446744073709551616
+        }
+      ]
+    },
+    {
+      "case": "score-straddling-int64-min",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "neg": {
+            "type": "integer",
+            "minimum": -9223372036854775809,
+            "maximum": -9223372036854775807
+          }
+        }
+      },
+      "questions": {
+        "neg": {
+          "type": "score",
+          "instructions": "Score `neg` from -9223372036854775809 to -9223372036854775807",
+          "criteria": [
+            "-9223372036854775809",
+            "-9223372036854775808",
+            "-9223372036854775807"
+          ]
+        }
+      },
+      "plan": [
+        {
+          "name": "neg",
+          "kind": "score",
+          "options": [],
+          "minimum": -9223372036854775809
+        }
+      ]
+    },
+    {
+      "case": "score-straddling-int64-max",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "pos": {
+            "type": "integer",
+            "minimum": 9223372036854775807,
+            "maximum": 9223372036854775809
+          }
+        }
+      },
+      "questions": {
+        "pos": {
+          "type": "score",
+          "instructions": "Score `pos` from 9223372036854775807 to 9223372036854775809",
+          "criteria": [
+            "9223372036854775807",
+            "9223372036854775808",
+            "9223372036854775809"
+          ]
+        }
+      },
+      "plan": [
+        {
+          "name": "pos",
+          "kind": "score",
+          "options": [],
+          "minimum": 9223372036854775807
         }
       ]
     },
@@ -1186,6 +1356,150 @@
             [
               "3",
               3
+            ]
+          ],
+          "minimum": null
+        }
+      ]
+    },
+    {
+      "case": "ref-pointer-token-unescapes-a-slash",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "p": {
+            "$ref": "#/$defs/a~1b"
+          }
+        },
+        "$defs": {
+          "a/b": {
+            "enum": [
+              "a",
+              "b"
+            ]
+          }
+        }
+      },
+      "questions": {
+        "p": {
+          "type": "choice",
+          "instructions": "What is `p`?",
+          "criteria": {
+            "a": null,
+            "b": null
+          }
+        }
+      },
+      "plan": [
+        {
+          "name": "p",
+          "kind": "choice",
+          "options": [
+            [
+              "a",
+              "a"
+            ],
+            [
+              "b",
+              "b"
+            ]
+          ],
+          "minimum": null
+        }
+      ]
+    },
+    {
+      "case": "ref-pointer-token-unescapes-a-tilde",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "p": {
+            "$ref": "#/definitions/a~0b"
+          }
+        },
+        "definitions": {
+          "a~b": {
+            "enum": [
+              "c",
+              "d"
+            ]
+          }
+        }
+      },
+      "questions": {
+        "p": {
+          "type": "choice",
+          "instructions": "What is `p`?",
+          "criteria": {
+            "c": null,
+            "d": null
+          }
+        }
+      },
+      "plan": [
+        {
+          "name": "p",
+          "kind": "choice",
+          "options": [
+            [
+              "c",
+              "c"
+            ],
+            [
+              "d",
+              "d"
+            ]
+          ],
+          "minimum": null
+        }
+      ]
+    },
+    {
+      "case": "ref-pointer-token-decodes-tilde-one-first",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "p": {
+            "$ref": "#/$defs/~01"
+          }
+        },
+        "$defs": {
+          "~1": {
+            "enum": [
+              "x",
+              "y"
+            ]
+          },
+          "/": {
+            "enum": [
+              "slash",
+              "other"
+            ]
+          }
+        }
+      },
+      "questions": {
+        "p": {
+          "type": "choice",
+          "instructions": "What is `p`?",
+          "criteria": {
+            "x": null,
+            "y": null
+          }
+        }
+      },
+      "plan": [
+        {
+          "name": "p",
+          "kind": "choice",
+          "options": [
+            [
+              "x",
+              "x"
+            ],
+            [
+              "y",
+              "y"
             ]
           ],
           "minimum": null
@@ -2208,7 +2522,39 @@
       }
     },
     {
-      "case": "choice-unknown-label-falls-back-to-the-label",
+      "case": "choice-json-null-selects-the-null-option",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "tier": {
+            "enum": [
+              "gold",
+              null
+            ]
+          }
+        }
+      },
+      "answers": {
+        "tier": {
+          "type": "choice",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "choice": null,
+          "probabilities": {
+            "gold": 0.2,
+            "null": 0.8
+          }
+        }
+      },
+      "values": {
+        "tier": null
+      }
+    },
+    {
+      "case": "choice-unknown-label-is-omitted",
       "schema": {
         "type": "object",
         "properties": {
@@ -2235,8 +2581,66 @@
           }
         }
       },
+      "values": {}
+    },
+    {
+      "case": "const-false-projects-to-false",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "off": {
+            "const": false
+          }
+        }
+      },
+      "answers": {
+        "off": {
+          "type": "choice",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "choice": "false",
+          "probabilities": {
+            "false": 1.0
+          }
+        }
+      },
       "values": {
-        "code": "99"
+        "off": false
+      }
+    },
+    {
+      "case": "mixed-enum-true-label-projects-to-the-boolean",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "ans": {
+            "enum": [
+              true,
+              "maybe"
+            ]
+          }
+        }
+      },
+      "answers": {
+        "ans": {
+          "type": "choice",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "choice": "true",
+          "probabilities": {
+            "true": 0.9,
+            "maybe": 0.1
+          }
+        }
+      },
+      "values": {
+        "ans": true
       }
     },
     {
@@ -2341,6 +2745,101 @@
       },
       "values": {
         "n": -2
+      }
+    },
+    {
+      "case": "score-projection-beyond-uint64",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "huge": {
+            "type": "integer",
+            "minimum": 18446744073709551616,
+            "maximum": 18446744073709551618
+          }
+        }
+      },
+      "answers": {
+        "huge": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 0.0,
+          "probabilities": {
+            "0": 0.1,
+            "1": 0.2,
+            "2": 0.7
+          },
+          "legend": {}
+        }
+      },
+      "values": {
+        "huge": 18446744073709551618
+      }
+    },
+    {
+      "case": "score-projection-straddling-int64-min-to-long",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "neg": {
+            "type": "integer",
+            "minimum": -9223372036854775809,
+            "maximum": -9223372036854775807
+          }
+        }
+      },
+      "answers": {
+        "neg": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 1.0,
+          "probabilities": {
+            "0": 0.1,
+            "1": 0.8,
+            "2": 0.1
+          },
+          "legend": {}
+        }
+      },
+      "values": {
+        "neg": -9223372036854775808
+      }
+    },
+    {
+      "case": "score-projection-straddling-int64-max-to-bigint",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "pos": {
+            "type": "integer",
+            "minimum": 9223372036854775807,
+            "maximum": 9223372036854775809
+          }
+        }
+      },
+      "answers": {
+        "pos": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 2.0,
+          "probabilities": {},
+          "legend": {}
+        }
+      },
+      "values": {
+        "pos": 9223372036854775809
       }
     },
     {
@@ -2462,6 +2961,93 @@
       "values": {
         "n": 0
       }
+    },
+    {
+      "case": "score-level-past-maximum-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 99.0,
+          "probabilities": {},
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-negative-level-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": -2.0,
+          "probabilities": {},
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-oversized-probabilities-past-levels-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 4.0,
+          "probabilities": {
+            "0": 0.05,
+            "1": 0.05,
+            "2": 0.05,
+            "3": 0.05,
+            "4": 0.8
+          },
+          "legend": {}
+        }
+      },
+      "values": {}
     },
     {
       "case": "noul-exactly-half-is-true",
@@ -2729,9 +3315,432 @@
         "urgency": 4,
         "needs_human": false
       }
+    },
+    {
+      "case": "noul-nan-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "answers": {
+        "ok": {
+          "type": "noul",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "noul": "nan"
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "noul-posinf-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "answers": {
+        "ok": {
+          "type": "noul",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "noul": "inf"
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "noul-neginf-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "answers": {
+        "ok": {
+          "type": "noul",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "noul": "-inf"
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-nan-without-probabilities-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": "nan",
+          "probabilities": {},
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-posinf-without-probabilities-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": "inf",
+          "probabilities": {},
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-neginf-without-probabilities-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": "-inf",
+          "probabilities": {},
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-nan-probability-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 0.0,
+          "probabilities": {
+            "0": 0.8,
+            "1": "nan",
+            "2": 0.2
+          },
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-inf-probability-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 0.0,
+          "probabilities": {
+            "0": 0.8,
+            "1": "inf",
+            "2": 0.2
+          },
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-null-probability-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 0.0,
+          "probabilities": {
+            "0": 0.8,
+            "1": null,
+            "2": 0.2
+          },
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-sparse-probability-keys",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 0.0,
+          "probabilities": {
+            "0": 0.1,
+            "2": 0.9
+          },
+          "legend": {}
+        }
+      },
+      "values": {
+        "n": 3
+      }
+    },
+    {
+      "case": "score-non-canonical-probability-keys-only-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 1.0,
+          "probabilities": {
+            "01": 0.9,
+            " 1": 0.05,
+            "+1": 0.05
+          },
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-negative-canonical-probability-key-is-omitted",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 0.0,
+          "probabilities": {
+            "-1": 0.9,
+            "0": 0.1
+          },
+          "legend": {}
+        }
+      },
+      "values": {}
+    },
+    {
+      "case": "score-sparse-tie-takes-earliest-index",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 3
+          }
+        }
+      },
+      "answers": {
+        "n": {
+          "type": "score",
+          "confidence": 0.6,
+          "answer_confidence": 0.7,
+          "action": {
+            "act_probability": 0.2
+          },
+          "score": 2.0,
+          "probabilities": {
+            "2": 0.5,
+            "0": 0.5
+          },
+          "legend": {}
+        }
+      },
+      "values": {
+        "n": 1
+      }
     }
   ],
   "refusals": [
+    {
+      "case": "enum-of-one-boolean-twice",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "flag": {
+            "enum": [
+              true,
+              true
+            ]
+          }
+        }
+      },
+      "error": "properties.flag: enum values produce duplicate choice labels"
+    },
+    {
+      "case": "anyof-with-a-boolean-schema-branch",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "anyOf": [
+              {
+                "enum": [
+                  "a",
+                  "b"
+                ]
+              },
+              true
+            ]
+          }
+        }
+      },
+      "error": "properties.x: unsupported schema {'anyOf': [{'enum': ['a', 'b']}, True]}"
+    },
+    {
+      "case": "oneof-with-a-null-literal-branch",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "x": {
+            "oneOf": [
+              {
+                "enum": [
+                  "a",
+                  "b"
+                ]
+              },
+              null
+            ]
+          }
+        }
+      },
+      "error": "properties.x: unsupported schema {'oneOf': [{'enum': ['a', 'b']}, None]}"
+    },
     {
       "case": "free-string",
       "schema": {
@@ -3119,6 +4128,20 @@
       "error": "properties.n: 'maximum' 1 is below 'minimum' 5"
     },
     {
+      "case": "maximum-below-minimum-beyond-uint64",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "huge": {
+            "type": "integer",
+            "minimum": 18446744073709551618,
+            "maximum": 18446744073709551616
+          }
+        }
+      },
+      "error": "properties.huge: 'maximum' 18446744073709551616 is below 'minimum' 18446744073709551618"
+    },
+    {
       "case": "too-many-score-levels",
       "schema": {
         "type": "object",
@@ -3131,6 +4154,20 @@
         }
       },
       "error": "properties.n: 11 levels exceeds MAX_SCORE_LEVELS=10; narrow the range or use an enum"
+    },
+    {
+      "case": "too-many-score-levels-huge-span",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "huge": {
+            "type": "integer",
+            "minimum": -1180591620717411303424,
+            "maximum": 1180591620717411303424
+          }
+        }
+      },
+      "error": "properties.huge: 2361183241434822606849 levels exceeds MAX_SCORE_LEVELS=10; narrow the range or use an enum"
     },
     {
       "case": "empty-property-schema",

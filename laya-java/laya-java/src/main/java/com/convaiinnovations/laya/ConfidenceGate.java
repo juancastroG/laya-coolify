@@ -1,7 +1,11 @@
 package com.convaiinnovations.laya;
 
+import com.convaiinnovations.laya.decode.PythonSum;
 import com.convaiinnovations.laya.json.PythonJson;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
@@ -102,6 +106,133 @@ public final class ConfidenceGate {
         }
         double fallback = answer.confidence();
         return Double.isFinite(fallback) ? OptionalDouble.of(fallback) : OptionalDouble.empty();
+    }
+
+    /**
+     * The {@code confidence} Jev would report for this answer's probabilities, or empty when
+     * none applies.
+     *
+     * <p>Laya's {@code confidence} is normalised entropy, and Jev's is a different formula:
+     *
+     * <ul>
+     *   <li>{@code choice}: {@code (max(p) - 1/n) / (1 - 1/n)}</li>
+     *   <li>{@code score}: {@code max(0, 1 - sum(p_i * |i - mode|) / D)}, where {@code D} is the
+     *       same sum for a uniform distribution</li>
+     * </ul>
+     *
+     * <p>Both are {@code 1.0} for a single option, and a zero total is read as uniform. A
+     * {@link Answer.Noul} has no Jev confidence, and malformed probabilities — empty, null,
+     * non-finite, negative, or a non-integer score level key — return empty rather than a guess.
+     * Summation uses CPython 3.12's Neumaier compensated {@code sum()} so results match Python
+     * bit for bit.
+     */
+    public static OptionalDouble jevConfidence(Answer answer) {
+        if (answer == null) {
+            return OptionalDouble.empty();
+        }
+        boolean isScore;
+        double[] p;
+        if (answer instanceof Answer.Choice choice) {
+            isScore = false;
+            Map<String, Double> probabilities = choice.probabilities();
+            if (probabilities == null || probabilities.isEmpty()) {
+                return OptionalDouble.empty();
+            }
+            p = new double[probabilities.size()];
+            int idx = 0;
+            for (Double value : probabilities.values()) {
+                if (value == null || !Double.isFinite(value) || value < 0.0) {
+                    return OptionalDouble.empty();
+                }
+                p[idx++] = value;
+            }
+        } else if (answer instanceof Answer.Score score) {
+            isScore = true;
+            Map<String, Double> probabilities = score.probabilities();
+            if (probabilities == null || probabilities.isEmpty()) {
+                return OptionalDouble.empty();
+            }
+            List<ScoreEntry> entries = new ArrayList<>(probabilities.size());
+            for (Map.Entry<String, Double> entry : probabilities.entrySet()) {
+                String key = entry.getKey();
+                Double value = entry.getValue();
+                if (key == null || value == null || !Double.isFinite(value) || value < 0.0) {
+                    return OptionalDouble.empty();
+                }
+                int level;
+                try {
+                    level = Integer.parseInt(key);
+                } catch (NumberFormatException ignored) {
+                    return OptionalDouble.empty();
+                }
+                entries.add(new ScoreEntry(level, value));
+            }
+            entries.sort(Comparator.comparingInt(ScoreEntry::level));
+            p = new double[entries.size()];
+            for (int i = 0; i < entries.size(); i++) {
+                p[i] = entries.get(i).probability();
+            }
+        } else {
+            return OptionalDouble.empty();
+        }
+
+        int n = p.length;
+        if (n == 1) {
+            return OptionalDouble.of(1.0);
+        }
+        double total = PythonSum.sum(p);
+        if (!Double.isFinite(total)) {
+            // Individually finite weights can still overflow when added. A common scale cancels
+            // in the normalization, and scaling by the maximum keeps every addend at most 1.
+            double scale = p[0];
+            for (int i = 1; i < n; i++) {
+                if (p[i] > scale) {
+                    scale = p[i];
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                p[i] /= scale;
+            }
+            total = PythonSum.sum(p);
+        }
+        if (total != 0.0) {
+            for (int i = 0; i < n; i++) {
+                p[i] /= total;
+            }
+        } else {
+            double uniform = 1.0 / n;
+            for (int i = 0; i < n; i++) {
+                p[i] = uniform;
+            }
+        }
+        if (!isScore) {
+            double maxP = p[0];
+            for (int i = 1; i < n; i++) {
+                if (p[i] > maxP) {
+                    maxP = p[i];
+                }
+            }
+            return OptionalDouble.of((maxP - 1.0 / n) / (1.0 - 1.0 / n));
+        }
+        int mode = 0;
+        for (int i = 1; i < n; i++) {
+            if (p[i] > p[mode]) {
+                mode = i;
+            }
+        }
+        double[] spreadTerms = new double[n];
+        double center = (n - 1) / 2.0;
+        double[] uniformTerms = new double[n];
+        for (int i = 0; i < n; i++) {
+            spreadTerms[i] = p[i] * Math.abs(i - mode);
+            uniformTerms[i] = Math.abs(i - center);
+        }
+        double spread = PythonSum.sum(spreadTerms);
+        double uniformSpread = PythonSum.sum(uniformTerms) / n;
+        return OptionalDouble.of(Math.max(0.0, 1.0 - spread / uniformSpread));
+    }
+
+    private record ScoreEntry(int level, double probability) {
     }
 
     /**
@@ -215,8 +346,7 @@ public final class ConfidenceGate {
         if (minConfidence == null) {
             return Optional.empty();
         }
-        double threshold = checkMinConfidence(minConfidence);
-        return Optional.of(gate(answers, answer -> threshold, threshold == 0.0));
+        return applyValidated(answers, checkMinConfidence(minConfidence));
     }
 
     /**
@@ -229,7 +359,16 @@ public final class ConfidenceGate {
         if (minConfidence == null) {
             return Optional.empty();
         }
-        Map<String, Double> thresholds = checkMinConfidenceMap(minConfidence);
+        return applyValidated(answers, checkMinConfidenceMap(minConfidence));
+    }
+
+    static Optional<Map<String, Gated>> applyValidated(Map<String, Answer> answers,
+                                                       double threshold) {
+        return Optional.of(gate(answers, answer -> threshold, threshold == 0.0));
+    }
+
+    static Optional<Map<String, Gated>> applyValidated(Map<String, Answer> answers,
+                                                       Map<String, Double> thresholds) {
         // A map is never the "0.0 clears the flag" case: the reference applies that only to a
         // scalar 0.0, because under a map each answer has its own threshold and one of them
         // being zero says nothing about the others.

@@ -5,6 +5,29 @@
   </picture>
 </p>
 
+<p align="center"><b>Typed decisions for agents and workflows, in one forward pass, on your own machine.</b><br/>
+Text, images, audio and video. 73k tokens of context. Calibrated probabilities, and an honest "I should not decide".</p>
+
+<p align="center">From <a href="https://embedding.in">Embedding Space</a>, an AI lab for the world: pushing AI toward accelerated learning, with calibrated decision engines and alignment.</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/laya/"><img src="https://img.shields.io/pypi/v/laya.svg" alt="PyPI version" /></a>
+  <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-green.svg" alt="License: Apache 2.0" /></a>
+  <a href="https://nandhakishorm.github.io/laya/"><img src="https://img.shields.io/badge/docs-online-2ea44f" alt="Docs" /></a>
+  <a href="https://huggingface.co/convaiinnovations/laya"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Models-convaiinnovations-blue" alt="Models on Hugging Face" /></a>
+  <a href="https://github.com/sponsors/NandhaKishorM"><img src="https://img.shields.io/badge/Sponsor-ea4aaa?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub" /></a>
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="https://nandhakishorm.github.io/laya/">Docs</a> ·
+  <a href="#benchmarks-at-a-glance">Benchmarks</a> ·
+  <a href="https://huggingface.co/spaces/convaiinnovations/laya-demo">Demo</a> ·
+  <a href="https://colab.research.google.com/drive/15d4Yv__KHeHjshVb-6PRTfqVllxih2S3?usp=sharing">Colab</a>
+</p>
+
+<p align="center"><img src="https://raw.githubusercontent.com/NandhaKishorM/laya/main/assets/laya-architecture.svg" width="900" alt="How laya decides: the message and the question with its options become one sequence, with a [M] marker before each option. A ModernBERT encoder reads it all at once, a small decision head refines it, and each marker gets a score: billing 99.3 percent. The answer is billing, or it escalates when unsure. One forward pass, no text generated." /></p>
+
 > **Cite this work.** M, N.; M, A. From Laya to Vega: Open Non-Autoregressive Decision Models with Calibrated Probabilities. *Preprints* **2026**, 2026110781. [https://doi.org/10.20944/preprints202611.0781.v1](https://doi.org/10.20944/preprints202611.0781.v1)
 
 <details>
@@ -24,52 +47,66 @@
 
 </details>
 
-**Multilingual, non-autoregressive System 1 decision engine.** Typed decisions over 100+ languages in a single forward pass — 33 ms — trained with reinforcement learning against strictly proper scoring rules (RLCD), with a router that picks the right checkpoint per request.
-
-<div align="center">
-
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/15d4Yv__KHeHjshVb-6PRTfqVllxih2S3?usp=sharing)
-[![PyPI version](https://img.shields.io/pypi/v/laya.svg)](https://pypi.org/project/laya/)
-[![Docs](https://img.shields.io/badge/docs-online-2ea44f)](https://nandhakishorm.github.io/laya/)
-[![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Model-convaiinnovations%2Flaya-blue)](https://huggingface.co/convaiinnovations/laya)
-[![Multilingual](https://img.shields.io/badge/%F0%9F%A4%97%20Model-laya--multilingual-blue)](https://huggingface.co/convaiinnovations/laya-multilingual)
-[![Hugging Face Space](https://img.shields.io/badge/%F0%9F%A4%97%20Space-laya--demo-orange)](https://huggingface.co/spaces/convaiinnovations/laya-demo)
-[![Dev.to Article](https://img.shields.io/badge/dev.to-Read%20Article-0A0A0A?logo=devdotto&logoColor=white)](https://dev.to/nandakishor_m_6cc0adfde9f/i-built-non-autoregressive-decision-models-a-year-ago-then-a-frontier-lab-called-it-a-18me)
-[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-nandakishorm-FFDD00?logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/nandakishorm)
-[![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](https://opensource.org/licenses/Apache-2.0)
-
-</div>
-
-## Installation
-
 ```bash
-python -m pip install laya
-```
-
-With [uv](https://docs.astral.sh/uv/), run `uv add laya` in a uv project or `uv pip install laya` in a virtual environment.
-
-Python 3.10 or newer. Optional extras: `laya[serve]` (HTTP server), `laya[mcp]` (MCP server), `laya[langchain]` (LangChain and LangGraph), `laya[llamaindex]` (LlamaIndex selectors), `laya[crewai]` (CrewAI routing), `laya[onnx]` (ONNX Runtime), `laya[fast]` (TileLang GPU fast path), `laya[structured]` (pydantic models in `decide`), `laya[vision]` (Pillow and torchvision, for `predict(image=...)` and `predict(video=...)`), `laya[audio]` (soundfile, to decode audio files). Step-by-step setup for each platform, CPU-only or GPU PyTorch builds, and troubleshooting are in [Installation details](#installation-details).
-
-For TypeScript / Node.js / browser, see [`laya-ts/`](https://github.com/NandhaKishorM/laya/tree/main/laya-ts/). npm releases (`npm install laya-ts`) are published from this repository's `laya-ts-v*` release tags.
-
-**Long documents.** `laya-multilingual` reads up to 8,192 tokens with `max_len=8192`. Measured accuracy and time by document length, reproducible with [`research/scripts/bench_long_context.py`](https://github.com/NandhaKishorM/laya/blob/main/research/scripts/bench_long_context.py):
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/NandhaKishorM/laya/main/assets/long_context_8192.png" alt="laya-multilingual with max_len=8192: 16 to 18 of 20 requests correct with up to about 4,000 tokens of text before them, more variable beyond" width="100%" />
-</p>
-
-## Quickstart
-
-One argument puts vegaml's engine under laya's names: a frozen 0.8B reader with a small physics engine on top, so every answer carries a conformal prediction set, an abstain flag, an out-of-distribution flag and a route decided without a threshold you had to guess at. Text, images, speech and 73k-token documents go through the same call. Python 3.10 or newer; details in [vega inside laya](#vega-inside-laya-agentvegamltrue).
-
-```bash
-python -m pip install -U laya   # 0.4.23 or newer: vegaml comes with it
+pip install -U laya
 ```
 
 ```python
 import laya
 
-agent = laya.Agent(vegaml=True)   # the 0.8B universal reader (nandakishorm/vega-U), the default
+agent = laya.Agent(vegaml=True)
+out = agent.predict("We were billed twice for March. Refund it today or we cancel.",
+                    {"department": {"type": "choice", "instructions": "Which department should handle this?",
+                                    "criteria": {"billing": "invoices, refunds", "technical": "bugs, outages"}}})
+out["answers"]["department"]["choice"]     # 'billing', with probabilities, a prediction set and abstain
+```
+
+`laya.Agent()` with no argument loads laya's English encoder checkpoint instead, the default again since 0.6.0: on short English decisions it was about as accurate as the new engine with its fitted heads, more accurate than the engine alone, and 5 to 10 times faster on a CPU ([What's new in 0.6.0](#whats-new-in-060)).
+
+Python 3.10 or newer. Optional extras (HTTP server, MCP, LangChain, ONNX, images, audio), `uv`, GPU builds and per-platform steps are in [Installation details](#installation-details).
+
+## What it does
+
+- **Text, images, audio and video.** `agent.predict(...)` with `image=`, `audio=` or `video=` gives the same typed answers as for text.
+- **73,728 tokens of context.** Whole contracts, threads and logs in one read.
+- **Abstain and unbound**, explained below.
+- **Physics, not text generation.** Each candidate answer is a valley; the input is a particle that rolls and settles in one. Deterministic, constant cost, nothing generated.
+- **Any LLM as the reader.** One small decision engine on top of a frozen reader, from 0.8B to 27B.
+
+### How abstain and unbound work
+
+The input is placed as a particle in a small decision space where every candidate answer is a valley. Where the particle settles, and how deep, is the answer and its probability.
+
+- **`abstain`**: it declines to commit. The threshold is calibrated so that, among the answers it does give, the error rate stays under the configured risk (10% by default).
+- **`prediction_set`**: the conformal set, every option the answer could still be at `alpha` 0.10. One option means it is sure; two or more means the input really is ambiguous.
+- **`unbound`**: the particle settled far from every valley, so the input looks unlike anything it knows (likely off-distribution). It is reported on every answer but does not route on its own: measured, it also fired on 71% of normal banking77 rows, so it would have sent most good answers to review.
+- **`route`**: what to do with it, `auto` or `review`. Without labels, `review` when it abstains or the set holds more than one option. With labels (`agent.fit` / `agent.calibrate`), a band placed where precision holds at 95% on your rows decides. Gate on `route`, never on a confidence number.
+
+### Benchmarks at a glance
+
+**Learning from a stream, November 2026** (4B reader, held-out rows):
+
+| | laya | Jev 1.14 |
+|---|---|---|
+| banking77, 924 held out, after 4,928 rows | **87.5%**, ECE 0.028, 92.5% routed auto at 91.5% precision | 79.4% as shipped (ECE 0.078), 85.7% with examples |
+| typed-decisions, 2,000 decisions, after 1,200 rows | 73.7%, ECE **0.031** | 74.7%, ECE 0.047 (level) |
+
+**Across readers**, one byte-identical decision engine, 50,676 held-out records: 0.8B 76.5%, 4B 79.1%, 27B 81.1%, ECE 0.010 to 0.021.
+
+**Where it loses.** Zero-shot on generic public suites a large hosted model leads. As a prompt-injection gate on real traffic (ToxicChat, 1.8% attacks), Jev untaught catches 79.1% at 0.3% refused against 73.0% at 0.7% for a fitted head. The benchmarks further down are for the classic encoder checkpoints.
+
+<sub>Under the hood the new engine comes from [vegaml](https://github.com/NandhaKishorM/vegaml), installed with laya. Without `vegaml=True`, `laya.Agent()` loads the classic English encoder.</sub>
+
+**Multilingual, non-autoregressive System 1 decision engine.** Typed decisions over 100+ languages in a single forward pass — 33 ms — trained with reinforcement learning against strictly proper scoring rules (RLCD), with a router that picks the right checkpoint per request.
+
+## Quickstart
+
+`laya.Agent(vegaml=True)` loads laya's new engine: a frozen 0.8B reader with a small physics engine on top, so every answer carries a conformal prediction set, an abstain flag, an out-of-distribution flag and a route decided without a threshold you had to guess at. Text, images, speech and 73k-token documents go through the same call. `laya.Agent()` loads [the English encoder checkpoint](#the-laya-checkpoints-without-vegaml), the default before 0.5.0 and again since 0.6.0. Python 3.10 or newer; details in [vega inside laya](#vega-inside-laya-agentvegamltrue).
+
+```python
+import laya
+
+agent = laya.Agent(vegaml=True)   # the new engine with a 0.8B reader
 
 # Switching the model underneath is one string. Every option keeps the same engine, questions and fields:
 #   laya.Agent(vegaml="4b")                                # the Qwen3.5-4B reader from the same Hub repo
@@ -77,8 +114,8 @@ agent = laya.Agent(vegaml=True)   # the 0.8B universal reader (nandakishorm/vega
 #   laya.Agent(vegaml="nandakishorm/vega-U")               # any Hub repo id holding a vega-U checkpoint
 #   laya.Agent(vegaml="./my-reader/")                      # a local dir from VegaAgent.attach(...), your own LLM ported in
 #   laya.Agent(vegaml=True, backbone="Qwen/Qwen3.5-0.8B")  # name the reader weights explicitly, e.g. a mirror
-# Without the argument, laya's own encoders, also by Hub name:
-#   laya.Agent("convaiinnovations/laya")                   # English, 33 ms on a T4
+# Without vegaml=, one of laya's own encoders loads instead; laya.Agent() is the English one:
+#   laya.Agent("convaiinnovations/laya")                   # English, 39.5 ms on a T4
 #   laya.Agent("convaiinnovations/laya-multilingual")      # 100+ languages, up to 8,192 tokens with max_len=8192
 #   laya.Agent("convaiinnovations/laya-typed-decisions")   # fine-tuned for the typed-decisions workflows
 
@@ -99,8 +136,8 @@ print(ans["choice"])             # billing
 print(ans["probabilities"])      # {"billing": 0.91, "technical": 0.04, "other": 0.05}
 print(ans["prediction_set"])     # ["billing"]: the options the answer could still be, at alpha 0.1
 print(ans["abstain"])            # False: the engine is not refusing this one
-print(ans["unbound"])            # False: the state looks like something it has seen
-print(ans["route"])              # "auto"; "review" when the set, abstain or unbound say so
+print(ans["unbound"])            # False: the state looks like something it has seen (reported, never routes)
+print(ans["route"])              # "auto"; "review" when the engine abstains or the set holds more than one
 print(out["answers"]["churn_risk"]["noul"])   # probability the answer is yes
 ```
 
@@ -111,14 +148,14 @@ The output keeps laya's shape (`choice`, `score`, `noul`, `probabilities`, `answ
 ```python
 from laya.vega import Router
 
-router = Router(fast=laya.Agent(), vega=agent)
+router = Router(fast=laya.Agent("convaiinnovations/laya"), vega=agent)
 out = router.predict(state, questions)
 print(out["routing"])            # {"model": "fast", "reason": "short English text, no fitted head: the fast encoder is enough"}
 out = router.predict("मुझसे मार्च में दो बार शुल्क लिया गया, कृपया डुप्लिकेट राशि वापस करें।", questions)
 print(out["routing"]["model"])   # vega: non-English goes to the reader
 ```
 
-The rule, in order: an image or audio goes to vega; text longer than the fast model's context goes to vega; non-English or non-Latin text goes to vega; a question with a fitted head goes to vega; everything else goes to the encoder. `model="vega"` or `model="fast"` forces one.
+The rule, in order: an image, audio or video goes to vega; a `Router` with no fast model attached sends everything to vega; text longer than the fast model's context goes to vega; non-English or non-Latin text goes to vega; a question with a fitted head goes to vega; everything else goes to the encoder. `model="vega"` or `model="fast"` forces one, except that `model="fast"` with an image, audio or video raises `ValueError`.
 
 **Images, speech, video, long documents.** The questions and the answer shape do not change with the input:
 
@@ -243,13 +280,19 @@ for text in ["मुझसे मार्च में दो बार शु�
 # multilingual technical
 ```
 
+**Long documents.** `laya-multilingual` reads up to 8,192 tokens with `max_len=8192`. Measured accuracy and time by document length, reproducible with [`research/scripts/bench_long_context.py`](https://github.com/NandhaKishorM/laya/blob/main/research/scripts/bench_long_context.py):
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/NandhaKishorM/laya/main/assets/long_context_8192.png" alt="laya-multilingual with max_len=8192: 16 to 18 of 20 requests correct with up to about 4,000 tokens of text before them, more variable beyond" width="100%" />
+</p>
+
 > **Long documents on the checkpoints: `laya-multilingual` reads up to 8,192 tokens.** It ships with a 1,024-token limit that cuts long documents off, so pass `max_len=8192` for them:
 >
 > ```python
 > result = router.predict(long_document, questions, model="multilingual", max_len=8192)
 > ```
 >
-> In the table above, 16 to 18 of 20 requests were answered correctly with up to about 4,000 tokens of text before them; beyond that results vary (8 to 17 of 20), so check long-document accuracy on your own data. Short inputs give identical answers with `max_len=8192`, and speed follows the input's real length, not the limit: short inputs are unchanged, and a 4,000-token input takes about 1.7 s on an Apple GPU. Name the checkpoint with `model="multilingual"`, since long mostly-English text would otherwise route to the English checkpoint. With `vegaml=True` none of this applies: the reader takes 73,728 tokens whole.
+> In the chart above, 16 to 18 of 20 requests were answered correctly with up to about 4,000 tokens of text before them; beyond that results vary (8 to 17 of 20), so check long-document accuracy on your own data. Short inputs give identical answers with `max_len=8192`, and speed follows the input's real length, not the limit: short inputs are unchanged, and a 4,000-token input takes about 1.7 s on an Apple GPU. Name the checkpoint with `model="multilingual"`, since long mostly-English text would otherwise route to the English checkpoint. With `vegaml=True` none of this applies: the reader takes 73,728 tokens whole.
 
 From the command line, `laya "My payment failed twice" --preset triage` answers a ready-made question set. More in the [full quickstart](#quickstart-route-mode-recommended) and the [docs](https://nandhakishorm.github.io/laya/).
 
@@ -257,26 +300,70 @@ From the command line, `laya "My payment failed twice" --preset triage` answers 
 
 The shipped checkpoints work zero-shot, but fine-tuning on decisions from your own domain is where accuracy jumps. On the typed-decisions benchmark (2,000 decisions across four workflows), the fine-tuned `laya-typed-decisions` checkpoint scores **0.766** accuracy, against **0.362** for the base English checkpoint on the same decisions.
 
-**[Fine-tuning notebook](https://github.com/NandhaKishorM/laya/blob/main/notebooks/laya_finetune_typed_decisions_2xT4_kaggle.ipynb)** (Kaggle 2xT4) and **[Apple Silicon script](https://github.com/NandhaKishorM/laya/blob/main/notebooks/laya_finetune_typed_decisions_mps.py)** (MPS / CPU): run the whole loop (build dataset, train with RLCD, calibrate temperatures, evaluate, export). Details in [Fine-Tuning](#fine-tuning).
+How to do it, on Kaggle or on Apple Silicon: [Fine-Tuning](#fine-tuning).
 
 ## Documentation
 
 **[nandhakishorm.github.io/laya](https://nandhakishorm.github.io/laya/)**: guides for [prediction hooks](https://nandhakishorm.github.io/laya/hooks/), [schema-driven decisions](https://nandhakishorm.github.io/laya/structured/), [Docker](https://nandhakishorm.github.io/laya/docker/) and [LangChain and LangGraph](https://nandhakishorm.github.io/laya/langchain/), plus a full [API reference](https://nandhakishorm.github.io/laya/reference/).
 
-## What's new in 0.4.30
+## What's new in 0.6.0
 
-* **`Agent(vegaml=True)` refuses bad input by name instead of training on it.** A yes/no gold
-  of `1.0` used to train as `false`; fit golds are now read the way laya's fine-tune reads them
-  (#1474), a gold keyed to no question is refused (#1477), and a malformed question is refused
-  through laya's own question check (#1476). A non-finite number from the engine is refused
-  before it can become a confident `auto` decision (#1475).
-* **Hooks run on vega.** `on_predict_start`, `on_predict_end` and `on_error`, plus
-  `hooks_raise` and `hooks_timeout`, now work on `VegaAgent.predict` as on every laya surface
-  (#1480).
-* **Video and policies.** Frame times report the frame each one came from (#1481), a clip with
-  no duration no longer crashes the banner fallback (#1478), and a malformed policy manifest is
-  a `PolicyError` (#1487). Loading a trained policy and how routing works are in
-  [docs/vegaml.md](https://github.com/NandhaKishorM/laya/blob/main/docs/vegaml.md).
+* **`laya.Agent()` loads the English encoder again; the new engine is `laya.Agent(vegaml=True)`.** On 513
+  answers across 16 decision workflows, on records written for the check and never seen by any fit, the
+  English checkpoint got 68.4% right and the new engine 55.8% zero-shot (70.0% with the heads below). On a
+  CPU the encoder took 0.14 s a call against 1.45 s (2 threads on an Apple M5's performance cores; 1.7 s
+  against 7.9 s on its efficiency cores) and about 1.5 GB less memory. Images, speech, video and documents
+  past 8,192 tokens still need the new engine, and `Router` still sends them to it.
+* **Fitted heads ship with laya** (`laya.fitted`): 19 heads for 13 common workflows, fitted on the new
+  engine's 0.8B reader and calibrated on rows they never saw, 1.4 MB in all. Ask a workflow's questions as
+  `laya.fitted.questions(name)` gives them and `laya.Agent(vegaml=True)` answers each with its head, with
+  calibrated probabilities, a conformal set and a route; other questions go to the engine as before. Each
+  head beat the zero-shot engine on fresh records; the counts are in
+  [vega inside laya](https://nandhakishorm.github.io/laya/vegaml/#fitted-heads-laya-ships).
+* **`Router` sends three of those workflows to the new engine**: tool calling, model routing and AI-ops
+  triage, where it beat the English encoder by 13 to 35 points (46% to 81%, 67% to 92%, 68% to 81%
+  right). Everything else stays on the encoders. `Router(vega_default=True)` (`LAYA_VEGA_DEFAULT=1`) sends
+  all text to the new engine; `vega_default=False` (`0`) keeps those three on the encoders too, as in 0.5.
+* **What these numbers do not show.** The records are small (22 to 62 answers a workflow), and the heads
+  and the three workflows were chosen on them, so the margins are optimistic. Every record was English.
+  The prompt-injection `block` head is not shipped: it was right on 325 of 550 public jailbreak prompts
+  against 485 without it.
+* laya now needs vegaml 0.20.8, the release the heads were checked against.
+
+## What's new in 0.5.13
+
+* **vega:** a bare `noul` question carried by its rows now counts its two options when fitting (#1627),
+  and `OptionStabilityHook` reads the single answer `VegaAgent.predict` hands it (#1628).
+* **CLI:** `--batch` with `--image`, `--audio` or `--video` is refused instead of ignoring the media (#1632).
+* **Policies:** `verify` names the key that signed: "Embedding Space" only for the key this release ships,
+  "trusted key <id>" for a key you passed in yourself (#1633).
+* **`verify/checkpoints.py --record`** refuses when a sibling file's digest moved, not only the weights (#1620).
+* **TypeScript and Java match Python** on boolean enums (#1621), escaped `$ref` pointers (#1623),
+  `anyOf`/`oneOf` with a non-object member (#1624) and empty or out-of-range answers in
+  `answersToJson` (#1631). Dependency bumps: `@types/node` (#1629), `actions/setup-node` (#1630).
+
+## What's new in 0.5.12
+
+- One line at the top of the README, the model cards and the PyPI page on the lab behind laya, Embedding Space, with a link to [embedding.in](https://embedding.in). No code changes.
+
+## What's new in 0.5.11
+
+* **`laya.load` refuses options it used to drop in silence**: PyTorch-only options with
+  `backend="onnx"` (#1615), `onnx_path` without `backend="onnx"` (#1616) and classic-encoder options
+  on the vega path (#1619) now raise `ValueError`. The compile options keep `load` on the classic
+  encoder (#1611), and vega gets `hooks_raise`, `hooks_concurrent` and `hooks_timeout` (#1610).
+* **Schema answers stay inside the schema**: a `score` level outside the field, or an answer object
+  without the keys its field reads, is left out instead of projected (#1567, #1568).
+* **`ONNXAgent`** works in a `with` block (#1617) and checks its temperatures and option layout at
+  load (#1569, #1614). Checkpoint configs saved with a UTF-8 BOM load (#1612).
+* **`verify/checkpoints.py`** checks every file a checkpoint needs, not only the weights (#1578).
+* **TypeScript and Java match Python** on rounding (#1580-#1582), the confidence gate (#1556),
+  calibration files (#1557) and out-of-field choices (#1559), plus 23 documentation corrections.
+
+## What's new in 0.5.7
+
+* Three helpers that loaded a separate package are removed, and laya now needs vegaml 0.20 or later.
+  Nothing else changes.
 
 ## Where to go next
 
@@ -287,9 +374,16 @@ The shipped checkpoints work zero-shot, but fine-tuning on decisions from your o
 | [`LOCAL_SETUP.md`](https://github.com/NandhaKishorM/laya/blob/main/LOCAL_SETUP.md) | running this checkout on macOS/Intel: pinned stack, checkpoint manifest, the two portability fixes, every verification run and its result |
 | [`BENCHMARKS.md`](https://github.com/NandhaKishorM/laya/blob/main/BENCHMARKS.md) | every benchmark run consolidated, all 51 languages, with the limits stated plainly |
 | [`research/README.md`](https://github.com/NandhaKishorM/laya/blob/main/research/README.md) | the harnesses that produce those numbers, and how to re-run them |
+| [Engineering write-up](https://dev.to/nandakishor_m_6cc0adfde9f/i-built-non-autoregressive-decision-models-a-year-ago-then-a-frontier-lab-called-it-a-18me) | the story of how laya was built |
 
 
 ## Installation details
+
+With [uv](https://docs.astral.sh/uv/), run `uv add laya` in a uv project or `uv pip install laya` in a virtual environment.
+
+Python 3.10 or newer. Optional extras: `laya[serve]` (HTTP server), `laya[mcp]` (MCP server), `laya[langchain]` (LangChain and LangGraph), `laya[llamaindex]` (LlamaIndex selectors), `laya[crewai]` (CrewAI routing), `laya[onnx]` (ONNX Runtime), `laya[fast]` (TileLang GPU fast path), `laya[structured]` (pydantic models in `decide`), `laya[vision]` (Pillow and torchvision, for `predict(image=...)` and `predict(video=...)`), `laya[audio]` (soundfile, to decode audio files). Step-by-step setup for each platform, CPU-only or GPU PyTorch builds, and troubleshooting are in [Installation details](#installation-details).
+
+For TypeScript / Node.js / browser, see [`laya-ts/`](https://github.com/NandhaKishorM/laya/tree/main/laya-ts/). npm releases (`npm install laya-ts`) are published from this repository's `laya-ts-v*` release tags.
 
 Python 3.10 or newer. The dependencies set that floor: `huggingface_hub` 1.x, `transformers` 5.x and `torch` 2.14 all require 3.10.
 
@@ -647,21 +741,7 @@ downloaded models between runs.
 
 Laya ships three checkpoints. The built-in **`Router`** is the recommended entry point: it evaluates any state in any language, automatically detects scripts and languages in sub-milliseconds, and dispatches to the optimal checkpoint in a single forward pass.
 
-> **Since 0.4.25, with vegaml installed:** the same `Router` also takes `image=`, `audio=` or `video=` in place of a state and sends them, states past 8,192 tokens, and questions with fitted heads to `laya.Agent(vegaml=True)`; everything else routes exactly as below. `Router(vega=False)` turns that off. See [the vega lane](https://nandhakishorm.github.io/laya/routing/#the-vega-lane).
-
-### Minimal example (30 seconds)
-
-```python
-from laya import Router
-
-router = Router()  # downloads only the selected checkpoint on first use
-result = router.predict(
-    {"body": "We were billed twice. Please refund the duplicate."},
-    {"billing": {"type": "noul", "instructions": "Does the user request a refund?"}},
-)
-print(result["answers"]["billing"]["noul"])  # P(true), a float from 0.0 to 1.0
-print(result["routing"]["model"])            # which checkpoint answered, e.g. 'english'
-```
+> **Since 0.4.25, with vegaml installed:** the same `Router` also takes `image=`, `audio=` or `video=` in place of a state and sends them, states past 8,192 tokens, questions with fitted heads and, since 0.6.0, the three decision workflows whose shipped heads beat the encoders (tool calling, model routing, AI-ops triage) to `laya.Agent(vegaml=True)`; everything else routes exactly as below. `Router(vega=False)` turns that off, and `Router(vega_default=False)` keeps those three workflows on the encoders. See [the vega lane](https://nandhakishorm.github.io/laya/routing/#the-vega-lane).
 
 Input is any state (`str`, `dict`, or `list` — text, email, ticket, JSON document) plus a dict of typed
 questions (`choice` = pick one label, `score` = ordinal levels, `noul` = yes/no statement check).
@@ -1188,23 +1268,7 @@ for measurements and limitations.
 
 ## vega inside laya: `Agent(vegaml=True)`
 
-One argument swaps the engine under laya's surface for [vegaml](https://github.com/NandhaKishorM/vegaml)'s:
-a frozen 0.8B universal reader with a small physics engine on top. Every method keeps its
-laya name; the answers gain what the engine knows that an encoder does not.
-
-```python
-import laya
-
-agent = laya.Agent(vegaml=True)                  # vegaml ships with laya 0.4.23 and newer
-out = agent.predict(state, questions)
-
-ans = out["answers"]["department"]
-ans["choice"]                                   # as always
-ans["prediction_set"]                           # the conformal set at alpha=0.1
-ans["abstain"]                                  # the engine's own refusal
-ans["unbound"]                                  # far from every well: likely off-distribution
-ans["route"], ans["route_reason"]               # "auto" or "review", decided for you
-```
+The new engine is covered in the [Quickstart](#quickstart): what it returns, fitting on your labels, images, audio, video and routing between it and the laya checkpoints. How the two compare:
 
 | | laya checkpoints | `Agent(vegaml=True)` |
 |---|---|---|
@@ -1214,20 +1278,6 @@ ans["route"], ans["route_reason"]               # "auto" or "review", decided fo
 | refusal | `min_confidence` you choose | `abstain`, `unbound`, the conformal set, the fitted band |
 | images, speech, video | no | `agent.predict(image=img, ...)`, `agent.predict(audio=wav, ...)`, `agent.predict(video=clip, ...)` |
 | speed on text (T4) | ~16 ms a decision batched | ~72 ms a decision |
-
-```python
-agent.fit(rows)                                 # rows: {"state", "questions", "gold" or "expected"}
-agent.predict(state, questions)                 # heads serve where they beat the engine; route from the band
-agent.save_calibration("fit/"); agent.load_calibration("fit/")
-agent.predict_long(document, questions)         # no windowing up to 73k tokens
-agent.predict(image=img, questions=questions)   # the reader's vision tower
-agent.predict(audio=wav, questions=questions, sampling_rate=16000)   # transcribed, then decided
-agent.predict(video="call.mp4", questions=questions)                  # speech if any, else frames
-
-from laya.vega import Router
-router = Router(fast=laya.Agent(), vega=agent)   # laya for short English text, vega otherwise
-router.predict(state, questions)["routing"]     # {"model": "fast" | "vega", "reason": ...}
-```
 
 **Nothing here needs a threshold from you.** `route` comes from the fitted band when you have
 run `fit` or `calibrate`, and otherwise from the engine's own conformal set, abstain flag and
@@ -1271,7 +1321,7 @@ else:
     route_automatically(ans["choice"])
 ```
 
-The threshold reads `answer_confidence` (`max(p)`) — the field temperature scaling fits, and the one the calibration figures describe — never the entropy `confidence`, which is normalised by the option count. It is not, however, a quantity that means the same thing at every option count. On the committed T4 run (`research/results/t4_colab_benchmark.json`, mean of `max(p)` over each suite's questions), `laya` averages **0.7677** on 3-option XNLI against **0.9659** on 20-option MASSIVE intent, while `laya-multilingual` runs the other way — **0.9152** against **0.8055**. Same field, same run, opposite ordering between the two checkpoints: one flat cutoff abstains at a different accuracy target for every question shape, and neither checkpoint's direction is a rule to extrapolate.
+The threshold reads `answer_confidence` (`max(p)`) — the field temperature scaling fits, and the one the calibration figures describe — falling back to the entropy `confidence`, which is normalised by the option count, only when an answer carries no `answer_confidence`. It is not, however, a quantity that means the same thing at every option count. On the committed T4 run (`research/results/t4_colab_benchmark.json`, mean of `max(p)` over each suite's questions), `laya` averages **0.7677** on 3-option XNLI against **0.9659** on 20-option MASSIVE intent, while `laya-multilingual` runs the other way — **0.9152** against **0.8055**. Same field, same run, opposite ordering between the two checkpoints: one flat cutoff abstains at a different accuracy target for every question shape, and neither checkpoint's direction is a rule to extrapolate.
 
 That is why `min_confidence` also accepts a per-bucket map (#394). These are illustrative cuts — fit them, as below:
 
@@ -1619,8 +1669,9 @@ package:
 |---|---|---|
 | `LAYA_DEVICE` | (auto) | Same as `laya.serve`: the device type is lower-cased (`CUDA` → `cuda`, `CUDA:0` → `cuda:0`) and passed to torch, whose device parser is case-sensitive |
 | `LAYA_PRELOAD` | `1` | Same as `laya.serve`: build the checkpoints at startup, not lazily |
-| `LAYA_MODELS` | `english,multilingual` | Comma list to preload (serve contract). MCP difference: an empty value preloads `english,multilingual` so `typed-decisions` stays lazy; in `laya.serve` empty means every checkpoint |
+| `LAYA_MODELS` | `english,multilingual` | Comma list to preload (serve contract). MCP difference: an empty value preloads `english,multilingual` so `typed-decisions` stays lazy; in `laya.serve` empty means every checkpoint. With `LAYA_VEGA_DEFAULT=1`, empty builds the vega lane |
 | `LAYA_THREADS` | (torch default) | Same as `laya.serve`: cap torch intra-op threads for CPU inference; keep it at or below the physical core count |
+| `LAYA_VEGA_DEFAULT` | (unset) | Same as `laya.serve`: unset sends text to the encoders, with vega for media, long states and the three workflows whose shipped fitted heads beat the encoders; `1` sends all text to vega; `0` keeps all text the encoders can read on them |
 | `LAYA_AUTO_TASK` | `0` | Same as `laya.serve`: `1` lets a request whose question ids match a typed-decisions workflow route to that checkpoint, which is then loaded on demand; it never joins the preload list |
 
 The tools return structured JSON (answers with probabilities, routing metadata, device,
@@ -1680,7 +1731,9 @@ scheduled workflow evaluates the English checkpoint against the committed baseli
 
 ---
 
-## Benchmarks
+## Benchmarks: the classic laya checkpoints
+
+The new engine's numbers are in [Benchmarks at a glance](https://github.com/NandhaKishorM/laya#benchmarks-at-a-glance) at the top. This section measures the classic encoder checkpoints.
 
 Community diagnostics: [Chinese workplace decisions (Feishu-style)](https://github.com/NandhaKishorM/laya/blob/main/research/benchmarks/feishu_zh/README.md) · [中文说明](https://github.com/NandhaKishorM/laya/blob/main/research/benchmarks/feishu_zh/README.zh-CN.md). Includes frozen synthetic cases, archived paired Laya/Jev responses, and an offline audit; separate from the benchmark suites below. Also [Chinese short-command routing](https://github.com/NandhaKishorM/laya/blob/main/research/benchmarks/zh_short_commands/README.md) · [中文说明](https://github.com/NandhaKishorM/laya/blob/main/research/benchmarks/zh_short_commands/README.zh-CN.md): 18 frozen commands and a seven-rung ablation of the documented prompt guidance, which locates the accuracy loss on the four-question path rather than the six-option one.
 
@@ -1944,14 +1997,6 @@ Embedding the message alone gave the highest or tied-highest recall@20 for both 
 
 ---
 
-## Live Demo & Resources
-
-* **Hugging Face Model:** [convaiinnovations/laya](https://huggingface.co/convaiinnovations/laya)
-* **Interactive Web Demo:** [convaiinnovations/laya-demo](https://huggingface.co/spaces/convaiinnovations/laya-demo)
-* **Engineering Writeup:** [Read the full story on Dev.to](https://dev.to/nandakishor_m_6cc0adfde9f/i-built-non-autoregressive-decision-models-a-year-ago-then-a-frontier-lab-called-it-a-18me)
-
----
-
 ## Fine-Tuning
 
 Fine-tune Laya on your own domain data. Two training options are provided:
@@ -1985,12 +2030,6 @@ The notebook's calibration samples come from its training items; evaluate on sep
 data before claiming an improvement. Already published checkpoints are not rewritten.
 Run the CPU-only regression checks with `python tests/test_calibration_persistence.py`
 (synthetic configs and tiny local fixtures; no pretrained downloads or training).
-
-Fine-tuning is where most of the value is. On the typed-decisions benchmark the base
-checkpoints score near chance zero-shot (0.36 and 0.35 against a 0.318 random baseline),
-while the fine-tuned checkpoint reaches **0.766** on the same 2,000 decisions -- above
-TypeSafe Jev's published 0.727 and above the 0.735 teacher self-agreement ceiling. Treat Laya
-as a fast base to specialise, not as a zero-shot decision engine.
 
 Runtime on 2xT4 is roughly 4-5 hours for 4 epochs over ~30k questions.
 

@@ -125,6 +125,14 @@ def _unicode_digests():
         # direction.
         "mark": lambda ch: unicodedata.category(ch).startswith("M"),
         "initial": lambda ch: unicodedata.category(ch) in ("Lu", "Lt", "Lo"),
+        # CPython's `_PyUnicode_IsCased` and `_PyUnicode_IsCaseIgnorable`, which drive
+        # `handle_capital_sigma` in `Objects/unicodeobject.c`.
+        "cased": lambda ch: ch.isupper() or ch.islower() or unicodedata.category(ch) == "Lt",
+        "case_ignorable": lambda ch: (
+            not (0xD800 <= ord(ch) <= 0xDFFF)
+            and (ch + "\u03A3").lower()[-1] != "\u03C2"
+            and ("\u0391" + ch + "\u03A3").lower()[-1] == "\u03C2"
+        ),
     }
     out = {}
     for name, predicate in predicates.items():
@@ -134,12 +142,22 @@ def _unicode_digests():
         out[name] = digest.hexdigest()
 
     lower = hashlib.sha256()
+    sigma_before = hashlib.sha256()
+    sigma_between = hashlib.sha256()
+    sigma_after = hashlib.sha256()
     for cp in range(0x110000):
         if 0xD800 <= cp <= 0xDFFF:
             continue
-        mapped = ",".join(str(ord(c)) for c in chr(cp).lower())
+        ch = chr(cp)
+        mapped = ",".join(str(ord(c)) for c in ch.lower())
         lower.update(("%d:%s;" % (cp, mapped)).encode("ascii"))
+        sigma_before.update(b"1" if (ch + "\u03A3").lower()[-1] == "\u03C2" else b"0")
+        sigma_between.update(b"1" if ("\u0391" + ch + "\u03A3").lower()[-1] == "\u03C2" else b"0")
+        sigma_after.update(b"1" if ("\u0391\u03A3" + ch).lower()[1] == "\u03C2" else b"0")
     out["python_lower"] = lower.hexdigest()
+    out["final_sigma_before"] = sigma_before.hexdigest()
+    out["final_sigma_between"] = sigma_between.hexdigest()
+    out["final_sigma_after"] = sigma_after.hexdigest()
 
     from laya import lang
 
@@ -186,7 +204,8 @@ def lang_detect():
       * the four regexes, which no other language spells the same way -- Java's `\\w` admits
         combining marks that Python's does not, and `String.split` drops trailing empty fields
         where Python's keeps them;
-      * `str.lower()`, which is not `String.toLowerCase` (final sigma) and not one-to-one (U+0130);
+      * `str.lower()`, which follows CPython's Unicode version and Final_Sigma context rule and is
+        not one-to-one (U+0130);
       * `str.isspace()`, which `Character.isWhitespace` disagrees with on four code points, two of
         them the no-break spaces a pasted ticket is full of;
       * `round(x, 4)` and `round(x)`, both of which are half-to-EVEN on the exact binary value;
@@ -274,6 +293,7 @@ def lang_detect():
         ("joined-compound-names", "Nav/Com and OS/2 and C:\\DOS\\mode were all on the same list"),
         ("nbsp-joined-words", "Je\u00a0ne\u00a0peux\u00a0pas\u00a0me\u00a0connecter\u00a0a\u00a0mon\u00a0compte\u00a0du\u00a0tout"),
         ("final-sigma", "\u0394\u0395\u039d \u039c\u03a0\u039f\u03a1\u03a9 \u039d\u0391 \u03a3\u03a5\u039d\u0394\u0395\u0398\u03a9"),
+        ("final-sigma-word-end", "\u039f\u0394\u039f\u03a3 \u03a3\u03a5\u039d\u0394\u0395\u03a3\u0397\u03a3"),
         ("english-with-portuguese-line",
          "Customer ticket #4471\nNao consigo entrar na minha conta e a senha nao funciona\nAgent: asked for a screenshot"),
         ("english-stack-trace-with-german-line",
@@ -426,6 +446,36 @@ def lang_detect():
             }
         return row
 
+    final_sigma = [
+        {"name": name, "input": text, "expected": text.lower()}
+        for name, text in (
+            ("odos", "\u039f\u0394\u039f\u03a3"),
+            ("bare-sigma", "\u03a3"),
+            ("dot-sigma", ".\u03a3"),
+            ("word-final-before-space", "\u0391\u03a3 \u0392"),
+            ("medial-sigma", "\u0391\u03a3\u0391"),
+            ("final-before-dot", "\u0391\u03a3."),
+            ("combining-acute-before", "\u0391\u0301\u03a3"),
+            ("combining-acute-after", "\u0391\u03a3\u0301"),
+            ("combining-acute-between", "\u0391\u03a3\u0301\u0392"),
+            ("double-sigma-after-alpha", "\u0391\u03a3\u03a3"),
+            ("initial-sigma", "\u03a3\u0391"),
+            ("non-greek-cased-before", "A\u03a3"),
+            ("supplementary-cased-before", "\U00010400\u03a3"),
+            ("supplementary-cased-after", "\u0391\u03a3\U00010400"),
+            ("apostrophe-before", "\u0391'\u03a3"),
+            ("middle-dot-before", "\u0391\u00b7\u03a3"),
+            ("right-single-quote-before", "\u0391\u2019\u03a3"),
+            ("apostrophe-only-before", "'\u03a3"),
+            ("apostrophe-between", "\u0391\u03a3'\u0392"),
+            ("middle-dot-between", "\u0391\u03a3\u00b7\u0392"),
+            ("right-single-quote-between", "\u0391\u03a3\u2019\u0392"),
+            ("cased-and-case-ignorable-before", "\u02b0\u03a3"),
+            ("dotted-capital-I-before", "\u0130\u03a3"),
+            ("dotted-capital-I-after", "\u0391\u03a3\u0130"),
+        )
+    ]
+
     return {
         "thresholds": {
             "non_en_diacritic_rate": lang.NON_EN_DIACRITIC_RATE,
@@ -437,6 +487,7 @@ def lang_detect():
         "unicode_version": unicodedata.unidata_version,
         "unicode_digests": _unicode_digests(),
         "round_to_int": _round_to_int_cases(),
+        "final_sigma": final_sigma,
         "cases": [record(name, state) for name, state in cases]
                  + [record(name, state) for name, state in structured],
     }
@@ -1097,6 +1148,7 @@ def shortlist():
         "cosine": cosine_cases,
         "nonfinite": nonfinite,
         "cache_counters": _cache_counter_cases(),
+        "cache_float32": _cache_float32_cases(),
         "refusals": refusals,
         "predicts": predicts,
     }
@@ -1428,6 +1480,87 @@ def _cache_counter_cases():
     return calls
 
 
+def _cache_float32_cases():
+    """Rows and rankings from `cached_embed_fn`, pinning its float32 narrowing and overflow.
+
+    Python's `cached_embed_fn` casts freshly embedded rows with `np.asarray(raw, dtype=np.float32)`
+    and then runs `np.nan_to_num(..., nan=0.0, posinf=0.0, neginf=0.0)`. A port that keeps float64
+    rows differs on values not exactly representable in float32 (0.1, 1/3, float32 subnormals) and
+    keeps finite doubles beyond float32 range (3.4028235677973366e38, 1e300) instead of overflowing
+    them to inf and zeroing them.
+    """
+    import warnings
+    import numpy as np
+    from laya import shortlist as mod
+
+    row_inputs = [
+        ("rounding", [0.1, 1.0 / 3.0, -0.1, 1e-40]),
+        ("overflow-and-specials", [
+            3.4028235677973366e38, 1e300, -1e300, -0.0,
+            float("nan"), float("inf"), float("-inf"),
+        ]),
+    ]
+    rows = []
+    for name, values in row_inputs:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            wrapped = mod.cached_embed_fn(
+                lambda texts, vals=values: np.asarray([vals for _ in texts], dtype=np.float64),
+                maxsize=16,
+            )
+            first = wrapped(["x"])[0]
+            second = wrapped(["x"])[0]
+        assert np.array_equal(first, second), "%s: cached repeat differed" % name
+        rows.append({
+            "name": name,
+            "input": [_json_float(v) for v in values],
+            "expected": [_json_float(float(v)) for v in first],
+        })
+
+    ranking_specs = [
+        ("overflow-changes-order", "s", {"huge": "h", "neg": "n", "pos": "p"}, 2, {
+            "s": [1.0, 0.0],
+            "huge: h": [1e40, 0.0],
+            "neg: n": [-1.0, 0.0],
+            "pos: p": [0.1, 1.0 / 3.0],
+        }),
+        ("rounding-shifts-scores", "s", {"a": "a", "b": "b", "c": "c"}, 2, {
+            "s": [0.1, 1.0 / 3.0],
+            "a: a": [0.3, 0.7],
+            "b: b": [0.7, 0.3],
+            "c: c": [1e-40, 1.0],
+        }),
+    ]
+    rankings = []
+    for name, state, criteria, k, vectors in ranking_specs:
+        def stub(texts, vecs=vectors):
+            return np.asarray([vecs[t] for t in texts], dtype=np.float64)
+
+        u_labels, u_scores, _, _ = mod._rank(state, criteria, stub, k, None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            c_labels, c_scores, _, _ = mod._rank(
+                state, criteria, mod.cached_embed_fn(stub, maxsize=16), k, None
+            )
+        rankings.append({
+            "name": name,
+            "state": state,
+            "criteria": criteria,
+            "k": k,
+            "vectors": vectors,
+            "unwrapped": {
+                "labels": u_labels,
+                "scores": [_round_score(v) for v in u_scores],
+            },
+            "cached": {
+                "labels": c_labels,
+                "scores": [_round_score(v) for v in c_scores],
+            },
+        })
+
+    return {"rows": rows, "rankings": rankings}
+
+
 def _round_shortlist(shortlist):
     """Round the scores inside a `predict_shortlist` result, as the `cases` section rounds.
 
@@ -1689,6 +1822,7 @@ def sequences():
     the option-collision counter (`options_distinct`) is invisible from the ids alone.
     """
     import copy
+    import math
     import os
 
     from laya.common import build_sequence
@@ -1867,6 +2001,47 @@ def decode_answers():
     return out
 
 
+def lang_temperatures():
+    """`resolve_lang_temperatures` accept/refuse expectations, model-free.
+
+    Python computes `tbo_raw = cfg.get("temperature_by_options") or {}`, so every Python-falsy value
+    (`None`, `False`, `0`, `0.0`, `-0.0`, `""`, `[]`, `{}`) resolves to an empty map while any
+    truthy non-mapping (`[1]`, `"x"`, `1`, `1.5`, `True`) is refused with `ValueError`.
+    """
+    from laya.common import resolve_lang_temperatures
+
+    base_temperature = [1.5, 2.0, 2.5]
+    inputs = [
+        ("tbo-null", {"de": {"temperature_by_options": None}}),
+        ("tbo-empty-dict", {"de": {"temperature_by_options": {}}}),
+        ("tbo-empty-list", {"de": {"temperature_by_options": []}}),
+        ("tbo-zero-int", {"de": {"temperature_by_options": 0}}),
+        ("tbo-zero-float", {"de": {"temperature_by_options": 0.0}}),
+        ("tbo-neg-zero-float", {"de": {"temperature_by_options": -0.0}}),
+        ("tbo-empty-string", {"de": {"temperature_by_options": ""}}),
+        ("tbo-false", {"de": {"temperature_by_options": False}}),
+        ("tbo-mapping", {"zh-Hans": {"temperature": [2.0, 1.5, 3.0],
+                                     "temperature_by_options": {"choice:2": 2.5}}}),
+        ("tbo-nonempty-list", {"de": {"temperature_by_options": [1]}}),
+        ("tbo-nonempty-string", {"de": {"temperature_by_options": "x"}}),
+        ("tbo-nonzero-int", {"de": {"temperature_by_options": 1}}),
+        ("tbo-nonzero-float", {"de": {"temperature_by_options": 1.5}}),
+        ("tbo-true", {"de": {"temperature_by_options": True}}),
+    ]
+
+    cases = []
+    for cid, raw in inputs:
+        entry = {"id": cid, "base_temperature": base_temperature, "raw": raw}
+        try:
+            entry["resolved"] = resolve_lang_temperatures(raw, base_temperature)
+            entry["accepted"] = True
+        except ValueError as exc:
+            entry["accepted"] = False
+            entry["error"] = str(exc)
+        cases.append(entry)
+    return {"cases": cases}
+
+
 # Strings `repr` is asked for, chosen for the rule each one exercises rather than for realism:
 # quote selection in all four combinations, the letter escapes, the three widths of numeric escape,
 # and the printable non-ASCII that CPython deliberately does NOT escape.
@@ -1993,10 +2168,67 @@ def python_json():
     rounding["halfway"] = [i / 20000.0 for i in range(0, 20000, 53)]
     rounding["uniform"] = [rng.random() for _ in range(300)]
 
+    def encode_repr_value(v):
+        if isinstance(v, float):
+            if v != v:
+                return {"$float": "nan"}
+            if v == float("inf"):
+                return {"$float": "inf"}
+            if v == float("-inf"):
+                return {"$float": "-inf"}
+            return v
+        if isinstance(v, list):
+            return [encode_repr_value(item) for item in v]
+        if isinstance(v, dict):
+            return {k: encode_repr_value(val) for k, val in v.items()}
+        return v
+
+    repr_corpus = [
+        None,
+        True,
+        False,
+        0,
+        -7,
+        42,
+        9223372036854775807,
+        -9223372036854775808,
+        123456789012345678901234567890,
+        0.0,
+        -0.0,
+        0.1,
+        0.2,
+        0.3,
+        1e16,
+        1e-5,
+        0.0001,
+        1e23,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "",
+        "plain",
+        "single'quote",
+        'double"quote',
+        "both'and\"quotes",
+        "back\\slash",
+        "line1\nline2\r\t",
+        "\x00\x07\x1f\x7f\u00a0",
+        "caf\u00e9 \u4e2d\u6587 \U0001f600",
+        [],
+        {},
+        [1, "two", 3.0, True, False, None],
+        {"a": "b"},
+        {"b": 1, "a": 2, "z": [1, "x'y", 'p"q', None, True, 2.5, 1e16, 1e-5]},
+        {"nested": {"k": {"deep": [[], {}, 0.1, -0.0, float("nan"), float("inf"), float("-inf"),
+                                   123456789012345678901234567890]}}},
+        {"caf\u00e9": "\u4e2d\u6587", "ctrl\n\x00": ["a\\b", "c'd"]},
+    ]
+
     return {
         "doubles": [{"bits": bits(v), "repr": json.dumps(v)} for v in doubles],
         "structured": [{"value": v, "dumps": json.dumps(v, ensure_ascii=False)}
                        for v in structured],
+        "repr_values": [{"value": encode_repr_value(v), "repr": repr(v)} for v in repr_corpus],
         "round4": {name: [{"bits": bits(v), "r4": round(v, 4)} for v in values]
                    for name, values in rounding.items()},
         # `repr` and `%.0f` are the two formats the ROUTER's reason strings are built from, and
@@ -2007,6 +2239,83 @@ def python_json():
         "repr_digest": _repr_digest(),
         "percent0": [[fraction, "%.0f" % (100.0 * fraction)] for fraction in _PERCENT_CASES],
     }
+
+
+def json_numbers():
+    """CPython's `json.loads` accept/refuse outcomes and parsed values for number literals.
+
+    Needs no checkpoint. Covers the JSON number grammar
+    (`-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][-+]?[0-9]+)?`) and CPython's 4,300-digit integer limit
+    (`sys.get_int_max_str_digits()`), which counts digits only and excludes the leading sign.
+    """
+    import struct
+
+    def describe(value):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return {"type": "int", "value": str(value)}
+        if isinstance(value, float):
+            return {"type": "float", "bits": struct.unpack("<Q", struct.pack("<d", value))[0]}
+        if isinstance(value, list):
+            return {"type": "list", "items": [describe(item) for item in value]}
+        raise AssertionError("unexpected parsed type: %r" % (type(value),))
+
+    inputs = [
+        # Accepted edge cases
+        "0",
+        "-0",
+        "0.0",
+        "-0.0",
+        "0.5",
+        "-42",
+        "1e5",
+        "1E-5",
+        "1.5e+3",
+        "[0,1]",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "1" + "0" * 4299,
+        "-1" + "0" * 4299,
+        # Refused grammar violations and digit-cap overruns
+        "01",
+        "-01",
+        "00",
+        "[01]",
+        "+0.5",
+        ".5",
+        "-.5",
+        "0.",
+        "1.e5",
+        "1e",
+        "-",
+        "--1",
+        "1e+",
+        "1e-",
+        "1e+-1",
+        "1.2.3",
+        "1" + "0" * 4300,
+        "-1" + "0" * 4300,
+    ]
+
+    cases = []
+    for text in inputs:
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            cases.append({
+                "input": text,
+                "accepted": False,
+                "error": type(exc).__name__,
+            })
+        else:
+            cases.append({
+                "input": text,
+                "accepted": True,
+                "parsed": describe(parsed),
+            })
+
+    return {"cases": cases}
 
 
 # States and questions for the model-backed golden. Public question schema, because this one goes
@@ -2706,6 +3015,9 @@ def email_clean():
                               "do destinatario."),
         ("disclaimer-es", q + "\n\nEste mensaje es confidencial y para uso exclusivo del destinatario."),
         ("disclaimer-fr", q + "\n\nCe message est confidentiel et destiné uniquement au destinataire."),
+        ("disclaimer-fr-usage-exclusif", q + "\n\nUsage exclusif du destinataire."),
+        ("disclaimer-fr-usage-exclusif-fused",
+         "The account is locked\nUsage exclusif du destinataire."),
         ("disclaimer-print", q + "\n\nAntes de imprimir pense no meio ambiente."),
         ("disclaimer-mixed-paragraph", "Please refund the charge. This email and its contents are "
                                        "confidential and intended solely for the addressee."),
@@ -3802,6 +4114,7 @@ def confidence_gate():
     """
     import copy
     import math
+    import math
 
     from laya.confidence import GATE_STATES, apply_confidence_gate, check_min_confidence
 
@@ -3853,6 +4166,60 @@ def confidence_gate():
             "only %d case(s) reach a gated answer across %d state(s); this family exists to pin"
             " the three states and the no-op" % (gated, len(GATE_STATES)))
     return {"states": list(GATE_STATES), "cases": cases, "refusals": refusals}
+
+
+def jev_confidence():
+    """`laya.confidence.jev_confidence` over the shared `JEV_CASES` corpus plus overflow rescale.
+
+    Imports `JEV_CASES` from `laya-dotnet/tools/confidence_cases.py` so the corpus stays shared
+    across ports. Non-finite floats are encoded as the strings `"nan"`, `"inf"` and `"-inf"` so
+    the fixture is strict JSON.
+    """
+    import importlib.util
+    import math
+
+    from laya.confidence import jev_confidence as py_jev_confidence
+
+    corpus_path = os.path.join(REPO, "laya-dotnet", "tools", "confidence_cases.py")
+    spec = importlib.util.spec_from_file_location("_laya_confidence_cases", corpus_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    extra = [
+        {"name": "overflow-sum-choice-even",
+         "answer": {"type": "choice", "probabilities": {"a": 1e308, "b": 1e308}},
+         "typed": True},
+        {"name": "overflow-sum-choice-skewed",
+         "answer": {"type": "choice", "probabilities": {"a": 1e308, "b": 1e307, "c": 1e307}},
+         "typed": True},
+        {"name": "overflow-sum-score",
+         "answer": {"type": "score", "probabilities": {"0": 1e308, "1": 1e308, "2": 1e307}},
+         "typed": True},
+    ]
+
+    def clean(value):
+        if isinstance(value, float):
+            if math.isnan(value):
+                return "nan"
+            if math.isinf(value):
+                return "inf" if value > 0 else "-inf"
+            return value
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        return value
+
+    cases = []
+    for entry in list(mod.JEV_CASES) + extra:
+        result = py_jev_confidence(entry["answer"])
+        cases.append({
+            "name": entry["name"],
+            "typed": entry["typed"],
+            "answer": clean(entry["answer"]),
+            "expected": result,
+        })
+    return {"cases": cases}
 
 #: Mirrored from `laya.structured` so the case lists below can be built at import time, which
 #: keeping this script's `laya` imports inside the builders requires. `structured()` asserts them
@@ -3912,10 +4279,18 @@ STRUCTURED_SCHEMAS = [
      {"type": "object", "properties": {"kind": {"const": None}}}),
     ("boolean-is-a-noul",
      {"type": "object", "properties": {"needs_human": {"type": "boolean"}}}),
-    # An enum whose values are ALL bools is a noul, not a two-option choice: the labels would be
-    # "True"/"False" and the head would be asked a choice question about a boolean.
+    # An enum of the two booleans is a noul, not a two-option choice: the head would be asked a
+    # choice question about a boolean.
     ("enum-of-booleans-is-a-noul",
      {"type": "object", "properties": {"flag": _sd_enum([True, False])}}),
+    # Only a two-valued boolean enum is a noul. A const false has one value and is a one-option
+    # choice: planned as a noul, its answer could come back true, a value the schema forbids.
+    ("const-false-is-a-one-option-choice",
+     {"type": "object", "properties": {"off": {"const": False}}}),
+    # A boolean inside a mixed enum is labelled with its JSON spelling, "true", not Python's
+    # str(True), so a label is the same string in every port.
+    ("mixed-enum-labels-a-boolean-as-json",
+     {"type": "object", "properties": {"ans": _sd_enum([True, "maybe"])}}),
     ("integer-is-a-score",
      {"type": "object", "properties": {"urgency": {"type": "integer",
                                                    "minimum": 1, "maximum": 5}}}),
@@ -3927,6 +4302,17 @@ STRUCTURED_SCHEMAS = [
      {"type": "object", "properties": {"n": {"type": "integer", "minimum": -2, "maximum": 2}}}),
     ("score-of-one-level",
      {"type": "object", "properties": {"n": {"type": "integer", "minimum": 7, "maximum": 7}}}),
+    # Out-of-int64 score bounds (#1740): a port that narrows bounds via `longValue()` silently
+    # truncates 2**64..2**64+2 to 0..2 and wraps ranges straddling int64 min/max.
+    ("score-with-bounds-beyond-uint64",
+     {"type": "object", "properties": {"huge": {"type": "integer",
+                                                "minimum": 2**64, "maximum": 2**64 + 2}}}),
+    ("score-straddling-int64-min",
+     {"type": "object", "properties": {"neg": {"type": "integer",
+                                               "minimum": -(2**63) - 1, "maximum": -(2**63) + 1}}}),
+    ("score-straddling-int64-max",
+     {"type": "object", "properties": {"pos": {"type": "integer",
+                                               "minimum": 2**63 - 1, "maximum": 2**63 + 1}}}),
     # An EMPTY description means "generate one", matching the reference's `description or ...`.
     # A port returning it unchanged asks a question with no instructions at all -- and a port
     # that returned the generated text for a NON-empty one would be caught by the case below,
@@ -4001,6 +4387,17 @@ STRUCTURED_SCHEMAS = [
     ("ref-into-definitions-draft-07",
      {"type": "object", "properties": {"dept": {"$ref": "#/definitions/Desk"}},
       "definitions": {"Desk": _sd_enum([1, 2, 3])}}),
+    # A $ref name escapes '/' as '~1' and '~' as '~0' (RFC 6901), decoded '~1' first, so '~01'
+    # names '~1' and not '/'.
+    ("ref-pointer-token-unescapes-a-slash",
+     {"type": "object", "properties": {"p": {"$ref": "#/$defs/a~1b"}},
+      "$defs": {"a/b": _sd_enum(["a", "b"])}}),
+    ("ref-pointer-token-unescapes-a-tilde",
+     {"type": "object", "properties": {"p": {"$ref": "#/definitions/a~0b"}},
+      "definitions": {"a~b": _sd_enum(["c", "d"])}}),
+    ("ref-pointer-token-decodes-tilde-one-first",
+     {"type": "object", "properties": {"p": {"$ref": "#/$defs/~01"}},
+      "$defs": {"~1": _sd_enum(["x", "y"]), "/": _sd_enum(["slash", "other"])}}),
     ("ref-with-a-sibling-description",
      {"type": "object",
       "properties": {"dept": {"$ref": "#/$defs/Desk", "description": "the field's"}},
@@ -4046,11 +4443,24 @@ STRUCTURED_PROJECTIONS = [
      {"type": "object", "properties": {"tier": _sd_enum(["gold", None])}},
      {"tier": _sd_answer("choice", choice="null",
                          probabilities={"gold": 0.2, "null": 0.8})}),
-    # A label no option carries comes back as the label itself rather than raising -- the model
-    # is constrained to the options, so this is a contract for a hand-built answer.
-    ("choice-unknown-label-falls-back-to-the-label",
+    # A JSON null choice is the null option's label, not an answer naming no option: Python's
+    # `_choice_label(None)` is "null", so a port reading the label as a raw string drops it.
+    ("choice-json-null-selects-the-null-option",
+     {"type": "object", "properties": {"tier": _sd_enum(["gold", None])}},
+     {"tier": _sd_answer("choice", choice=None,
+                         probabilities={"gold": 0.2, "null": 0.8})}),
+    # A label no option carries is omitted from the values rather than raising or passing the
+    # raw label through -- the model is constrained to the options, so this is a contract for a
+    # hand-built answer, and the label is a value the schema forbids.
+    ("choice-unknown-label-is-omitted",
      {"type": "object", "properties": {"code": _sd_enum([10, 20])}},
      {"code": _sd_answer("choice", choice="99", probabilities={"10": 0.5, "20": 0.5})}),
+    ("const-false-projects-to-false",
+     {"type": "object", "properties": {"off": {"const": False}}},
+     {"off": _sd_answer("choice", choice="false", probabilities={"false": 1.0})}),
+    ("mixed-enum-true-label-projects-to-the-boolean",
+     {"type": "object", "properties": {"ans": _sd_enum([True, "maybe"])}},
+     {"ans": _sd_answer("choice", choice="true", probabilities={"true": 0.9, "maybe": 0.1})}),
     # argmax over the probabilities, plus `minimum`. `score` itself is ignored when they exist,
     # and it is set here to a level that disagrees so a port reading it is caught.
     ("score-is-argmax-plus-minimum",
@@ -4066,6 +4476,21 @@ STRUCTURED_PROJECTIONS = [
      {"type": "object", "properties": {"n": {"type": "integer", "minimum": -2, "maximum": 2}}},
      {"n": _sd_answer("score", score=4.0,
                       probabilities={"0": 0.6, "1": 0.1, "2": 0.1, "3": 0.1, "4": 0.1})}),
+    # Exact projection when minimum or minimum + idx lies outside signed 64-bit range (#1740).
+    ("score-projection-beyond-uint64",
+     {"type": "object", "properties": {"huge": {"type": "integer",
+                                                "minimum": 2**64, "maximum": 2**64 + 2}}},
+     {"huge": _sd_answer("score", score=0.0,
+                         probabilities={"0": 0.1, "1": 0.2, "2": 0.7})}),
+    ("score-projection-straddling-int64-min-to-long",
+     {"type": "object", "properties": {"neg": {"type": "integer",
+                                               "minimum": -(2**63) - 1, "maximum": -(2**63) + 1}}},
+     {"neg": _sd_answer("score", score=1.0,
+                        probabilities={"0": 0.1, "1": 0.8, "2": 0.1})}),
+    ("score-projection-straddling-int64-max-to-bigint",
+     {"type": "object", "properties": {"pos": {"type": "integer",
+                                               "minimum": 2**63 - 1, "maximum": 2**63 + 1}}},
+     {"pos": _sd_answer("score", score=2.0, probabilities={})}),
     # A tie takes the FIRST level, because `max` over the index range keeps the earliest.
     ("score-argmax-tie-takes-the-first-level",
      {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
@@ -4082,6 +4507,18 @@ STRUCTURED_PROJECTIONS = [
     ("score-without-probabilities-rounds-half-to-even-odd-case",
      {"type": "object", "properties": {"n": {"type": "integer", "minimum": -2, "maximum": 2}}},
      {"n": _sd_answer("score", score=1.5, probabilities={})}),
+    # A level index outside the field's own levels is omitted, just as an unknown choice label is:
+    # returning `minimum + idx` unchecked would hand back a value the schema forbids.
+    ("score-level-past-maximum-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=99.0, probabilities={})}),
+    ("score-negative-level-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=-2.0, probabilities={})}),
+    ("score-oversized-probabilities-past-levels-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=4.0,
+                      probabilities={"0": 0.05, "1": 0.05, "2": 0.05, "3": 0.05, "4": 0.8})}),
     # Exactly 0.5 is TRUE: the comparison is `>=`, so a port spelling it `>` flips this one case
     # and no other.
     ("noul-exactly-half-is-true",
@@ -4121,11 +4558,69 @@ STRUCTURED_PROJECTIONS = [
       "urgency": _sd_answer("score", score=3.0,
                             probabilities={"0": 0.0, "1": 0.1, "2": 0.1, "3": 0.7, "4": 0.1}),
       "needs_human": _sd_answer("noul", noul=0.2)}),
+    # Unusable numeric payloads (non-finite floats, null probabilities, non-canonical or
+    # out-of-range probability keys) omit the field rather than raising or projecting a bogus value.
+    ("noul-nan-is-omitted",
+     {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+     {"ok": _sd_answer("noul", noul=float("nan"))}),
+    ("noul-posinf-is-omitted",
+     {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+     {"ok": _sd_answer("noul", noul=float("inf"))}),
+    ("noul-neginf-is-omitted",
+     {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+     {"ok": _sd_answer("noul", noul=float("-inf"))}),
+    ("score-nan-without-probabilities-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=float("nan"), probabilities={})}),
+    ("score-posinf-without-probabilities-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=float("inf"), probabilities={})}),
+    ("score-neginf-without-probabilities-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=float("-inf"), probabilities={})}),
+    ("score-nan-probability-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=0.0,
+                      probabilities={"0": 0.8, "1": float("nan"), "2": 0.2})}),
+    ("score-inf-probability-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=0.0,
+                      probabilities={"0": 0.8, "1": float("inf"), "2": 0.2})}),
+    ("score-null-probability-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=0.0,
+                      probabilities={"0": 0.8, "1": None, "2": 0.2})}),
+    # Sparse canonical integer keys: "1" is absent, so argmax runs over {0, 2} and picks 2.
+    ("score-sparse-probability-keys",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=0.0, probabilities={"0": 0.1, "2": 0.9})}),
+    # Non-canonical keys ("01", " 1", "+1") are ignored; with no canonical keys left, omit.
+    ("score-non-canonical-probability-keys-only-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=1.0,
+                      probabilities={"01": 0.9, " 1": 0.05, "+1": 0.05})}),
+    # A negative canonical integer key IS an index, wins argmax, and fails 0 <= idx < levels.
+    ("score-negative-canonical-probability-key-is-omitted",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=0.0, probabilities={"-1": 0.9, "0": 0.1})}),
+    # Sparse out-of-order tie: earliest numerical index wins regardless of insertion order.
+    ("score-sparse-tie-takes-earliest-index",
+     {"type": "object", "properties": {"n": {"type": "integer", "minimum": 1, "maximum": 3}}},
+     {"n": _sd_answer("score", score=2.0, probabilities={"2": 0.5, "0": 0.5})}),
 ]
 
 #: Every schema the mapping refuses, and the message a caller reads. The message is the contract
 #: here: it names the path, which is the only thing that makes a 32-field schema debuggable.
 STRUCTURED_REFUSALS = [
+    # A boolean repeated is a duplicate label, not a noul: only two distinct booleans are one.
+    ("enum-of-one-boolean-twice",
+     {"type": "object", "properties": {"flag": _sd_enum([True, True])}}),
+    # Only an array of object schemas is an Optional[...] wrapper. A boolean schema or a null
+    # branch is not dropped to leave one real branch: the whole union is unsupported.
+    ("anyof-with-a-boolean-schema-branch",
+     {"type": "object", "properties": {"x": {"anyOf": [_sd_enum(["a", "b"]), True]}}}),
+    ("oneof-with-a-null-literal-branch",
+     {"type": "object", "properties": {"x": {"oneOf": [_sd_enum(["a", "b"]), None]}}}),
     ("free-string", {"type": "object", "properties": {"note": {"type": "string"}}}),
     ("array", {"type": "object",
                "properties": {"tags": {"type": "array", "items": {"type": "string"}}}}),
@@ -4167,9 +4662,15 @@ STRUCTURED_REFUSALS = [
     ("maximum-below-minimum",
      {"type": "object", "properties": {"n": {"type": "integer",
                                              "minimum": 5, "maximum": 1}}}),
+    ("maximum-below-minimum-beyond-uint64",
+     {"type": "object", "properties": {"huge": {"type": "integer",
+                                                "minimum": 2**64 + 2, "maximum": 2**64}}}),
     ("too-many-score-levels",
      {"type": "object", "properties": {"n": {"type": "integer", "minimum": 0,
                                              "maximum": STRUCTURED_MAX_SCORE_LEVELS}}}),
+    ("too-many-score-levels-huge-span",
+     {"type": "object", "properties": {"huge": {"type": "integer",
+                                                "minimum": -(2**70), "maximum": 2**70}}}),
     ("empty-property-schema", {"type": "object", "properties": {"c": {}}}),
     ("property-is-not-an-object", {"type": "object", "properties": {"c": "nope"}}),
     ("unresolvable-ref",
@@ -4216,6 +4717,7 @@ def _structured_runner(results):
     stays visible: `decide` passes it down to `predict` and `decide_batch` does not.
     """
     import copy
+    import math
 
     class _Scripted:
         def __init__(self):
@@ -4317,6 +4819,7 @@ def structured():
     records.
     """
     import copy
+    import math
 
     from laya import structured as reference
     from laya.structured import (SchemaError, answers_to_json, decide, decide_batch,
@@ -4350,9 +4853,22 @@ def structured():
                       "minimum": f.minimum} for f in plan],
         })
 
+    def clean(value):
+        if isinstance(value, float):
+            if math.isnan(value):
+                return "nan"
+            if math.isinf(value):
+                return "inf" if value > 0 else "-inf"
+            return value
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        return value
+
     projections = []
     for cid, schema, answers in STRUCTURED_PROJECTIONS:
-        projections.append({"case": cid, "schema": schema, "answers": answers,
+        projections.append({"case": cid, "schema": schema, "answers": clean(answers),
                             "values": answers_to_json(answers, schema)})
 
     refusals = []
@@ -5237,9 +5753,183 @@ def _hook_predict_cases():
     return cases
 
 
+def calibration_file():
+    """`laya.calibrate.apply_calibration_payload` and `apply_binning_map` over the shared
+    synthetic corpus in `laya-dotnet/tools/calibration_cases.py`.
+    """
+    import importlib.util
+    import math
+    import types
+    import warnings
+    from laya.calibrate import CALIBRATION_VERSION, apply_binning_map, apply_calibration_payload
+    from laya.common import TEMP_MAX, TEMP_MIN
+
+    cases_path = os.path.join(REPO, "laya-dotnet", "tools", "calibration_cases.py")
+    spec = importlib.util.spec_from_file_location("_laya_calibration_cases", cases_path)
+    calc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(calc)
+
+    def encode_floats(value):
+        if isinstance(value, float):
+            if math.isnan(value):
+                return "nan"
+            if math.isinf(value):
+                return "inf" if value > 0 else "-inf"
+            return value
+        if isinstance(value, list):
+            return [encode_floats(v) for v in value]
+        if isinstance(value, dict):
+            return {k: encode_floats(v) for k, v in value.items()}
+        return value
+
+    payloads = []
+    for label, text, identity_name in calc.PAYLOAD_CASES:
+        identity = calc.IDENTITIES[identity_name]
+        agent = types.SimpleNamespace(**identity)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                apply_calibration_payload(agent, json.loads(text))
+                outcome = {
+                    "result": {
+                        "temperature": agent.temperature,
+                        "temperature_by_options": agent.temperature_by_options,
+                        "binning_map": agent.binning_map,
+                    }
+                }
+            except Exception as exc:
+                outcome = {"error_type": type(exc).__name__, "error_message": str(exc)}
+        outcome["warnings"] = [
+            {"category": w.category.__name__, "message": str(w.message)} for w in caught
+        ]
+        payloads.append(dict(label=label, json=text, identity=identity, **outcome))
+
+    lookups = []
+    for label, map_name, bucket, confidence_value in calc.LOOKUP_CASES:
+        try:
+            outcome = {"result": encode_floats(
+                apply_binning_map(confidence_value, bucket, calc.MAPS[map_name]))}
+        except Exception as exc:
+            outcome = {"error_type": type(exc).__name__, "error_message": str(exc)}
+        lookups.append(dict(
+            label=label,
+            map=map_name,
+            bucket=bucket,
+            confidence=encode_floats(confidence_value),
+            **outcome,
+        ))
+
+    return {
+        "temp_min": TEMP_MIN,
+        "temp_max": TEMP_MAX,
+        "version": CALIBRATION_VERSION,
+        "maps": calc.MAPS,
+        "payloads": payloads,
+        "lookups": lookups,
+    }
+
+
+def option_stability():
+    """OptionStabilityHook, make_variants, decide_reliability and calibrate_reliability (#1703).
+
+    Model-free: reuses the case builders from `laya-ts/scripts/option_stability_fixtures.py`
+    against this repository's `laya.hooks` and `laya.common.render_options`, plus two #1493
+    cases where options already keyed A, B, ... cause a rename variant to duplicate the original.
+    """
+    import importlib.util
+    import math
+    from laya import hooks
+    from laya.common import render_options
+
+    ts_script = os.path.join(REPO, "laya-ts", "scripts", "option_stability_fixtures.py")
+    spec = importlib.util.spec_from_file_location("_laya_ts_option_stability_fixtures", ts_script)
+    ts_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ts_mod)
+
+    cases = ts_mod.hook_cases(hooks, render_options)
+    cases.append(ts_mod.hook_case(
+        hooks, render_options, "already-lettered-sequential",
+        {"A": "first", "B": "second", "C": "third"},
+    ))
+    cases.append(ts_mod.hook_case(
+        hooks, render_options, "already-lettered-parallel-no-probe",
+        {"A": "first", "B": "second"},
+        layout="parallel",
+        options={"variants": ["letters"]},
+    ))
+    # #1736: CPython 3.12's Neumaier-compensated sum() diverges from naive left-to-right addition
+    # and flips the triage decision at both the accept and escalate boundaries.
+    cases.append(ts_mod.hook_case(
+        hooks, render_options, "compensated-sum-accept-down",
+        {"yes": "allow", "no": "deny"},
+        options={"variants": "fast", "accept": 0.8, "escalate": 0.6},
+        supports=[0.9, 0.8, 0.7],
+    ))
+    cases.append(ts_mod.hook_case(
+        hooks, render_options, "compensated-sum-accept-up",
+        {"yes": "allow", "no": "deny"},
+        options={"variants": "fast", "accept": 0.7, "escalate": 0.5},
+        supports=[0.5, 0.9, 0.7],
+    ))
+    cases.append(ts_mod.hook_case(
+        hooks, render_options, "compensated-sum-escalate-down",
+        {"yes": "allow", "no": "deny"},
+        options={"variants": "fast", "accept": 0.8, "escalate": 0.4},
+        supports=[0.6, 0.2, 0.4],
+    ))
+    # Non-string states seeded via Python's repr(state) (#1738), mirroring the non-str state
+    # cases in `laya-dotnet/tools/option_stability_cases.py`.
+    four_opts = {"north": "North", "south": "South", "east": "East", "west": "West"}
+    for name, state in [
+        ("state-dict", {"a": "b"}),
+        ("state-list", [1, "two", 3.0]),
+        ("state-true", True),
+        ("state-none", None),
+        ("state-int", 7),
+        ("state-nested", {
+            "a": 1,
+            "b": [1, 2.5, None, True, "x'y"],
+            "k": {"j": [[], {}, 'q"s', "caf\u00e9", "\u6211", 1e16]},
+        }),
+    ]:
+        cases.append(ts_mod.hook_case(
+            hooks, render_options, name, four_opts, states=[state],
+        ))
+
+    decisions = [
+        {"score": score, "accept": accept, "escalate": escalate,
+         "expected": hooks.decide_reliability(score, accept, escalate)}
+        for accept, escalate in [(None, None), (0.8, 0.6), (1.01, 0.0), (0.0, 0.0)]
+        for score in [0.0, math.nextafter(0.6, 0.0), 0.6, math.nextafter(0.8, 0.0), 0.8,
+                      math.nextafter(0.8, 1.0), 1.0]
+    ]
+    selected = [c for c in cases if c["name"] in ("below-accept", "at-accept", "above-accept")]
+    scores = [c["expected_results"][0]["answers"]["q"]["reliability"]["soft_stability"]
+              for c in selected]
+    correct = [False, False, True]
+    thresholds = list(hooks.calibrate_reliability(scores, correct, target_accuracy=1.0))
+
+    return {
+        "schema": "laya-option-stability/1",
+        "variant_cases": ts_mod.variants(hooks),
+        "hook_cases": cases,
+        "calibration_cases": ts_mod.calibrations(hooks),
+        "decision_cases": decisions,
+        "pipeline": {
+            "cases": [c["name"] for c in selected],
+            "correct": correct,
+            "options": {"targetAccuracy": 1.0},
+            "thresholds": thresholds,
+            "decisions": [hooks.decide_reliability(s, *thresholds) for s in scores],
+        },
+    }
+
+
 FAMILIES = {
+    "calibration_file.json": calibration_file,
     "structured.json": structured,
     "confidence_gate.json": confidence_gate,
+    "jev_confidence.json": jev_confidence,
     "predict_long.json": predict_long_scan,
     "window_plan.json": window_plan,
     "lang_tables.json": lang_tables,
@@ -5253,11 +5943,14 @@ FAMILIES = {
     "decode_text.json": decode_text,
     "sequences.json": sequences,
     "decode.json": decode_answers,
+    "lang_temperatures.json": lang_temperatures,
     "python_json.json": python_json,
+    "json_numbers.json": json_numbers,
     "email.json": email_clean,
     "predict.json": predict_golden,
     "typed_decisions.json": typed_decisions_golden,
     "hooks.json": hook_dispatch,
+    "option_stability.json": option_stability,
 }
 
 

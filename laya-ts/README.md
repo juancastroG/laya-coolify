@@ -32,6 +32,71 @@ to the English checkpoint, and detected non-Latin scripts route to multilingual.
 `new Router({ default: "english" })` to restore the earlier fallback; explicit `model` and `lang`
 options still take precedence.
 
+Serve a checkpoint of your own beside the built-ins with `register` (Python `Router.register`):
+
+```ts
+await router.register("papers", "./exports/papers", "fine-tune for papers"); // repo id, path or [repo, subfolder]
+await router.predict(state, questions, { model: "papers" });
+router.registered; // { papers: { source, description } }, built-ins excluded
+router.loadedRevisions; // resident name -> Agent revision or null
+await router.unregister("papers"); // refuses built-ins and the Router's default
+```
+
+Replacing a source unloads the resident Agent (`onEvict` fires). A name one edit from a built-in
+registers with a warning. `register` and `unregister` throw synchronously on a refusal; their
+promise settles after the `onEvict` hooks.
+
+## Local routing diagnostics
+
+Use `explain: true` on `analyse`, `Router.route`, or `Router.routeBatch` to inspect the
+detector's decisive branch without loading a checkpoint:
+
+```ts
+import { analyse, Router } from "laya-ts";
+
+const ticket = {
+  note: "This is an English note about the order. ".repeat(140),
+  customer: "status\nIch kann mich nicht anmelden und brauche Hilfe",
+};
+const router = new Router();
+const decision = router.route(ticket, {}, { explain: true });
+console.log(decision.detection?.diagnostic);
+// { stage: "value", reason: "named_value",
+//   source: { leafIndex: 1, path: ["customer"], line: 2 } }
+analyse(ticket, { explain: true });
+router.routeBatch([{ state: ticket, questions: {} }], { explain: true });
+```
+
+Omitting `explain` or setting it to `false` leaves the existing result shape unchanged;
+other supplied values throw `TypeError`, even for an empty batch or an explicit model.
+The option adds `diagnostic` to the analysis, or to a route's `detection`. It does not
+change detector thresholds, checkpoint selection, or the existing analysis fields.
+Explicit model/task choices, enabled typed workflows and decisive language hints still
+bypass detection (`detection: null`). `onRoute` sees the diagnostic and may replace the
+decision, including removing its detection. Prediction options are unchanged.
+
+`stage` is `whole_state`, `segment`, or `value`; `reason` identifies the branch that
+decided that verdict, not a confidence score or a full trace. Whole-state reasons cover
+missing letters, non-Latin scripts, insufficient words, language evidence, caps guards
+and non-English markers. Segment selection reports `named_segment`; the value fallback
+reports `named_value`, `non_latin_value`, or `diacritic_value`. The exported
+`LanguageDiagnosticReason` union lists the exact labels.
+
+Whole-state analysis has `source: null`. Otherwise, `source.leafIndex` is zero-based
+among decoded string leaves in the decisive traversal. `path` uses object keys as strings
+and ordinary array indices as numbers; a root string has `[]`. A key longer than 128
+Unicode code points or a custom array iterator makes the entire path `null`, retaining
+the leaf index. Paths describe ordinary objects and arrays as traversed; they are not
+a promise that a later read of a mutable object, getter or proxy returns the same value.
+
+Segment and value `line` numbers are one-based and count blank lines. The value fallback
+selects an eligible line with the most letters, retaining the first on a tie, and caps each
+line independently at 4000 Unicode code points. Diagnostics record the existing detector
+semantics without changing them. They add no input **value** excerpts,
+but paths contain field names, and legacy `mixedSegment` / route `reason` may still contain
+text. This is not a redaction facility. `AnalyseOptions`, `LanguageDiagnostic` and
+`RouteBatchOptions` are available from the package root.
+
 ## Browser (WebGPU → WASM fallback)
 
 ```ts
@@ -128,7 +193,12 @@ Port of the Python `laya.hooks` lifecycle. A hook is a `(ctx) => void` for `onPr
 `onPredictEnd`, or an object implementing any subset of `onPredictStart`, `onPredictEnd`,
 `onRoute`, `onLoad`, `onEvict`, `onError`. A hook may be `async`: it is awaited, in order, before the
 call continues, and a rejection follows `hooksRaise` like a thrown error. `onRoute` runs inside the
-synchronous `route()`, so it is not awaited and a rejection there is only logged:
+synchronous `route()`, so it is not awaited and a rejection there is only logged.
+
+`hooksTimeout` (seconds; on the Router or per call on `predict`, `predictLong`, `predictBatch`, `route`,
+`routeBatch`) bounds each awaited hook. A per-call value replaces the Router's and is validated even
+when no hook is installed. `route()` and `routeBatch()` are synchronous: they validate the value but
+cannot interrupt a synchronous `onRoute` hook, so only `predict`/`predictBatch` enforce it:
 
 ```ts
 const tracer = {
@@ -228,8 +298,10 @@ Agent/Router prediction lifecycle.
 
 Turn a JSON schema into typed values in one call — the port of Python's `laya.structured`
 (#280). Enum properties become choice questions, booleans become noul, bounded integers
-become scores; anything the fixed-option model cannot answer (free strings, arrays, nested
-objects, `$ref`) is rejected with a `SchemaError` naming the path:
+become scores, and a local `$ref` (`#/$defs/...`, `#/definitions/...`) is planned as the
+definition it names, so a pydantic `Enum` field is a choice; anything the fixed-option model
+cannot answer (free strings, arrays, nested objects) is rejected with a `SchemaError` naming
+the path:
 
 ```ts
 import { Agent, decide } from "laya-ts";
@@ -312,8 +384,10 @@ const budgeted = await router.predictBatch([
   { state: "ticket", questions, maxLen: 64, headMaxLen: 16 },
 ]);
 // Abstention is the same opt-in knob predict takes (`minConfidence`, or Python's
-// `min_confidence`): answers below it come back marked `low_confidence: true`, before each
-// request's onPredictEnd runs, so an audit hook sees what the caller sees. Unset writes nothing.
+// `min_confidence`): answers below it come back marked `low_confidence: true`, and every
+// answer carries `abstention` ("passed" | "abstained" | "unevaluated") and the
+// `abstention_threshold` its bucket was gated at, before each request's onPredictEnd runs,
+// so an audit hook sees what the caller sees. Unset writes nothing.
 const gated = await router.predictBatch(requests, null, { minConfidence: 0.8 });
 // Per-call hooks are composed like predict: installed hooks first, then this list,
 // then onPredictStart / onPredictEnd. null and [] add nothing. hooksRaise overrides
@@ -334,7 +408,7 @@ const traced = await router.predictBatch(requests, null, {
 // per request even when the batch fails.
 ```
 
-Python's `sort_by_length` grouping is not ported yet.
+`sortByLength` (Python's `sort_by_length`) sorts each window of eight batches by the longest encoded question row. It needs a `batchSize` above 1 and below the number of states, and results keep input order. `Router.predictBatch` forwards it and fills `opts.diagnostics.sort_by_length` (`groups`, `reordered`, `smallest`, `largest`). `batchSize` must be an integer (`true`, `2.5` and `"3"` throw `batch_size must be an integer count of states, got ...`); `null`, `0` and negatives mean no cap.
 
 ## Shortlist (many labels)
 
@@ -419,6 +493,21 @@ await router.predict(state, questions);                    // Router forwards th
 `Router.predict` forwards an explicit `lang` verbatim and otherwise the detected language
 (never `"en"` — matching Python, where detection only names non-English languages), so an
 override applies exactly to the requests it was fitted on.
+
+## Calibration files (`calibration`)
+
+A calibration file written by Python's `Agent.save_calibration` loads as a parsed value, the way
+`load_calibration` loads it in Python:
+
+```ts
+const calibration = JSON.parse(readFileSync("calibration.json", "utf8"));
+const agent = await Agent.load("convaiinnovations/laya", { calibration }); // or new Agent({ ..., calibration })
+```
+
+Its `temperature`, `temperature_by_options` and `binning_map` replace the checkpoint's, and a file
+with no `binning_map` clears the map. Language overrides keep the checkpoint's temperatures. A bad
+shape or binning value throws with Python's message, and an unusable temperature is clamped with
+Python's warning. The version-2 check that the file was fitted for this checkpoint is not made.
 
 
 ## Example (repo root)

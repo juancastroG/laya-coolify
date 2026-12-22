@@ -15,10 +15,10 @@ namespace Laya.Tests;
 public sealed partial class PredictParityTests(AllEnginesFixture fixture)
 {
     /// <summary>Probabilities and confidences: 4-dp values, so a rounding boundary is 1e-4 wide.</summary>
-    private const double ProbTolerance = 2e-4;
+    internal const double ProbTolerance = 2e-4;
 
     /// <summary>A score is a weighted sum over level indices, so it carries several of those errors.</summary>
-    private const double ScoreTolerance = 2e-3;
+    internal const double ScoreTolerance = 2e-3;
 
     // ── cross-checkpoint theory data ──────────────────────────────────────────
 
@@ -44,14 +44,16 @@ public sealed partial class PredictParityTests(AllEnginesFixture fixture)
         select new object[] { c, info };
 
     /// <summary>
-    /// The same cases as <see cref="AllSuccessCases"/>, for the split ONNX layout. The golden
-    /// answers are recorded once per checkpoint (not once per layout), so the same expected
-    /// values apply: the split graph is mathematically the fused graph cut in two, not a
-    /// different model. Skips per-checkpoint at run time via <see cref="AllEnginesFixture.RequireSplit"/>
+    /// The <see cref="SplitLayoutSubset"/> of <see cref="AllSuccessCases"/>, for the split ONNX
+    /// layout. The golden answers are recorded once per checkpoint (not once per layout), so the
+    /// same expected values apply: the split graph is mathematically the fused graph cut in two,
+    /// not a different model. Cases outside the subset are not listed at all (never skipped).
+    /// Skips per-checkpoint at run time via <see cref="AllEnginesFixture.RequireSplit"/>
     /// when <c>&lt;repo&gt;/onnx-split/&lt;checkpoint&gt;</c> is absent, exactly like the fused
     /// theories below skip when <c>onnx/&lt;checkpoint&gt;</c> is absent.
     /// </summary>
-    public static IEnumerable<object[]> AllSuccessCasesSplit() => AllSuccessCases();
+    public static IEnumerable<object[]> AllSuccessCasesSplit() =>
+        AllSuccessCases().Where(values => SplitLayoutSubset.Contains((GoldenCaseInfo)values[1]));
 
     /// <summary>Structured score levels whose legend must retain the exact rendered JSON text.</summary>
     public static IEnumerable<object[]> StructuredScoreCases() =>
@@ -63,8 +65,8 @@ public sealed partial class PredictParityTests(AllEnginesFixture fixture)
     [MemberData(nameof(StructuredScoreCases))]
     public void StructuredScoreLegendsAreRenderedText(LayaCheckpoint checkpoint, GoldenCaseInfo info)
     {
+        // Fused only: rendered legend text does not depend on the artifact layout.
         ReproducesTheRecordedAnswers(checkpoint, info);
-        ReproducesTheRecordedAnswersSplit(checkpoint, info);
     }
 
     [Theory]
@@ -242,7 +244,7 @@ public sealed partial class PredictParityTests(AllEnginesFixture fixture)
 
     // ── helpers ───────────────────────────────────────────────────────────────
 
-    private static void AssertChoice(JsonElement want, ChoiceAnswer got, string where)
+    internal static void AssertChoice(JsonElement want, ChoiceAnswer got, string where)
     {
         var probabilities = want.GetProperty("probabilities");
         // Labels in order, because the entire marker layout rests on labels being positional.
@@ -258,7 +260,7 @@ public sealed partial class PredictParityTests(AllEnginesFixture fixture)
         AssertClose(1.0, got.Probabilities.Sum(p => p.Value), 1e-3, $"{where}.probabilities sum");
     }
 
-    private static void AssertScore(JsonElement want, ScoreAnswer got, string where)
+    internal static void AssertScore(JsonElement want, ScoreAnswer got, string where)
     {
         // Python's JSON keys both the legend and the distribution by the stringified level index.
         var legend = want.GetProperty("legend");
@@ -278,7 +280,7 @@ public sealed partial class PredictParityTests(AllEnginesFixture fixture)
         AssertClose(want.GetProperty("score").GetDouble(), got.Score, ScoreTolerance, $"{where}.score");
     }
 
-    private static void AssertClose(double expected, double actual, double tolerance, string what) =>
+    internal static void AssertClose(double expected, double actual, double tolerance, string what) =>
         Assert.True(Math.Abs(expected - actual) <= tolerance,
             $"{what}: python {expected}, dotnet {actual} (tolerance {tolerance})");
 }

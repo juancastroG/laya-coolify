@@ -196,6 +196,16 @@ impl CheckpointGoldenData {
         self.load("meta.json")
     }
 
+    /// Whether this directory recorded the case family `"standard"`, `"batch"` or `"long"`. A
+    /// directory written by `tools/dump_golden.py --family ...` (the CI shards) names the families
+    /// it holds in `meta.json`; a full recording names none and holds all three.
+    pub fn has_family(&self, family: &str) -> bool {
+        match self.meta().get("families").and_then(Value::as_array) {
+            Some(families) => families.iter().any(|f| f.as_str() == Some(family)),
+            None => true,
+        }
+    }
+
     /// Every recorded case, in the order the dump script emitted them.
     pub fn index(&self) -> Vec<GoldenCaseInfo> {
         let doc = self.load("index.json");
@@ -267,6 +277,27 @@ impl CheckpointGoldenData {
             .collect()
     }
 
+    /// Cases recorded with `"kind": "decide"` or `"decide_batch"` (`ONNXAgent.decide` /
+    /// `decide_batch`): the ones that return a result, then the ones that raise.
+    pub fn decide_cases(&self) -> Vec<GoldenCaseInfo> {
+        self.decide_of(false)
+    }
+
+    /// The decide cases that raise a Python `ValueError`, `TypeError` or `SchemaError`.
+    pub fn decide_error_cases(&self) -> Vec<GoldenCaseInfo> {
+        self.decide_of(true)
+    }
+
+    fn decide_of(&self, expects_error: bool) -> Vec<GoldenCaseInfo> {
+        self.index()
+            .into_iter()
+            .filter(|c| {
+                matches!(c.kind.as_deref(), Some("decide" | "decide_batch"))
+                    && c.expects_error == expects_error
+            })
+            .collect()
+    }
+
     /// Cases recorded with `"kind": "shortlist"` (`shortlist_many_options`): a hashing-embedder
     /// reduced choice question run through the ordinary predict pipeline, not a plain
     /// `Agent.predict` recording, so it is kept out of [`Self::success_cases`].
@@ -289,9 +320,13 @@ impl CheckpointGoldenData {
         if !self.available() {
             return Vec::new();
         }
-        for info in self.index() {
-            if info.name == "lang_replace_de" {
-                return recorded_lang_table(&self.load_case(&info)["lang_temperatures"]);
+        // The same table is recorded in a case of each family, so a directory that holds only some
+        // of them (the CI shards, see `has_family`) still finds it.
+        const CARRIERS: [&str; 3] = ["lang_replace_de", "batch_lang_region_tag", "long_lang_scan"];
+        let index = self.index();
+        for carrier in CARRIERS {
+            if let Some(info) = index.iter().find(|info| info.name == carrier) {
+                return recorded_lang_table(&self.load_case(info)["lang_temperatures"]);
             }
         }
         Vec::new()
@@ -329,10 +364,44 @@ pub fn build_questions(questions: &Value) -> LayaResult<QuestionSet> {
             "noul" => build_noul(instructions, def.get("criteria")),
             other => panic!("question '{id}' has unknown type '{other}'"),
         };
+        // The recorded definition's `option_order`, exactly as the Python call carried it. It is not
+        // validated here: an invalid order must reach the engine, which is what rejects it.
+        let question = match def.get("option_order").and_then(Value::as_array) {
+            Some(order) => question.with_option_order(order.iter().map(|i| {
+                i.as_i64()
+                    .unwrap_or_else(|| panic!("question '{id}': option_order must hold integers"))
+            })),
+            None => question,
+        };
+        // The recorded `labels`, exactly as the Python call carried it (a null stays a null). Like
+        // the order, it is not validated here: the engine is what rejects a bad one.
+        let question = match def.get("labels") {
+            Some(labels) => question.with_labels(labels.clone()),
+            None => question,
+        };
         set.insert(id.clone(), question)
             .unwrap_or_else(|e| panic!("{e}"));
     }
     Ok(set)
+}
+
+/// Whether a recorded Python error is the `option_order` rejection of `Agent._check_question`.
+pub fn is_option_order_error(message: &str) -> bool {
+    message.contains("'option_order' must be a permutation of range(")
+}
+
+/// Whether a recorded Python error is a `labels` rejection of `Agent._check_question`
+/// (`_resolve_noul_labels`, or labels on a question that is not a noul).
+pub fn is_labels_error(message: &str) -> bool {
+    message
+        .contains("noul labels must map exactly 'false' and 'true' to distinct non-empty strings")
+        || message.contains("'labels' is only supported for noul questions")
+}
+
+/// Whether a recorded Python error is any per-question rejection of `Agent._check_question` that
+/// the SDK reports as `LayaError::InvalidQuestion`, with Python's text.
+pub fn is_question_check_error(message: &str) -> bool {
+    is_option_order_error(message) || is_labels_error(message)
 }
 
 fn build_choice(id: &str, instructions: Value, criteria: Option<&Value>) -> Question {

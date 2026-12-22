@@ -4,25 +4,32 @@ import {
   applyBinningMap,
   buildQuestionPrefix,
   checkBinningMap,
+  choiceEntries,
   clampTemperature,
   collateItems,
   collapsedOptions,
   confidenceFromProbs,
   answerConfidence,
   checkMinConfidence,
-  flagLowConfidence,
+  applyConfidenceGate,
   renderCriterion,
   renderOptions,
   sequenceWithState,
   serializeState,
+  setOwn,
   softmax,
   tempBucket,
   unpermuteProbs,
+  warnUnreachableTemperatureBuckets,
+  round4 as r4,
 } from "./common.js";
-import type { BinningMap, InternalQ, MinConfidence, OptionStats, SequenceStats } from "./common.js";
+import type { BinningMap, GateState, InternalQ, MinConfidence, OptionStats, SequenceStats } from "./common.js";
 import type { Batch, SessionProvider } from "./providers.js";
 import type { OptionStabilityReport } from "./option-stability.js";
 import { predictLong, recordLongResults, finishLongResults, isLongCall, type LongPredictOptions, type LongResult } from "./predict-long.js";
+import {
+  checkBatchSize, pyRepr, readCalibrationPayload, refuseUnsupportedOptionLayout, temperatureRejected, type CalibrationPayload,
+} from "./common.js";
 export type { LongPredictOptions, LongResult, LongUsage, LongAnswer, LongWindow } from "./predict-long.js";
 import { encodeWithData, parseTokenizerJson, type TokenizerLike } from "./tokenizer.js";
 import { decide, decideBatch, type DecideOptions, type DecideBatchOptions, type DecisionResult } from "./structured.js";
@@ -36,10 +43,11 @@ import {
   normaliseHooks,
   validateHooksTimeout,
   type HookArg,
-  type PredictHook,
+  type PredictHookArg,
 } from "./hooks.js";
 
-export const QTYPES: Record<string, number> = { choice: 0, score: 1, noul: 2 };
+export const QTYPES = Object.freeze({ choice: 0, score: 1, noul: 2 } as const);
+export const QTYPE_NAMES = Object.freeze({ 0: "choice", 1: "score", 2: "noul" } as const);
 
 export interface QuestionDef {
   type: string;
@@ -60,6 +68,8 @@ export interface ChoiceAnswer {
   answer_confidence: number;
   action: ActionInfo;
   low_confidence?: boolean;
+  abstention?: GateState;
+  abstention_threshold?: number;
   reliability?: OptionStabilityReport;
 }
 
@@ -72,6 +82,8 @@ export interface ScoreAnswer {
   answer_confidence: number;
   action: ActionInfo;
   low_confidence?: boolean;
+  abstention?: GateState;
+  abstention_threshold?: number;
 }
 
 export interface NoulAnswer {
@@ -81,6 +93,8 @@ export interface NoulAnswer {
   answer_confidence: number;
   action: ActionInfo;
   low_confidence?: boolean;
+  abstention?: GateState;
+  abstention_threshold?: number;
 }
 
 export type SystemAnswer = ChoiceAnswer | ScoreAnswer | NoulAnswer;
@@ -119,6 +133,11 @@ export interface AgentOptions {
   provider: SessionProvider;
   tok?: TokenizerLike;
   cfg?: AgentCfg;
+  /**
+   * The repo id or directory the checkpoint came from, named in load-time refusals as Python's
+   * `model_id_or_path` is. `Agent.load` sets it; a directly constructed Agent may leave it out.
+   */
+  modelIdOrPath?: string | null;
   /** Commit SHA the artifacts were loaded from (pinned/requested or `x-repo-commit`); null for local dirs. */
   revision?: string | null;
   max_len?: number;
@@ -128,6 +147,16 @@ export interface AgentOptions {
   /** Optional histogram-binning map applied to answer_confidence. */
   binning_map?: BinningMap | null;
   binningMap?: BinningMap | null;
+  /**
+   * A parsed calibration file, as Python's `Agent.save_calibration` writes it (`JSON.parse` the
+   * file and pass the value). Installed last, as Python's `load_calibration` is: its
+   * `temperature`, `temperature_by_options` and `binning_map` replace the checkpoint's and any
+   * given above, a file with no `binning_map` clears the map, and language overrides keep the
+   * checkpoint's temperatures. A bad shape or binning value throws with Python's message; an
+   * unusable temperature is clamped with a warning. The version-2 checkpoint identity check is
+   * not made: this port is not given the model id it compares.
+   */
+  calibration?: unknown;
   /**
    * Per-language temperature overrides, keyed by language code; keys are normalised to
    * their base subtag (`de-AT` -> `de`), matching Python `Agent(lang_temperatures=...)`.
@@ -140,8 +169,8 @@ export interface AgentOptions {
     { temperature?: unknown; temperature_by_options?: Record<string, unknown> } | null
   >;
   hooks?: HookArg;
-  onPredictStart?: PredictHook;
-  onPredictEnd?: PredictHook;
+  onPredictStart?: PredictHookArg;
+  onPredictEnd?: PredictHookArg;
   hooksRaise?: boolean;
   /** Timeout for each hook call in seconds (null = no limit). */
   hooksTimeout?: number | null;
@@ -156,14 +185,14 @@ export interface PredictOptions {
    */
   lang?: string | null;
   hooks?: HookArg;
-  onPredictStart?: PredictHook;
-  onPredictEnd?: PredictHook;
+  onPredictStart?: PredictHookArg;
+  onPredictEnd?: PredictHookArg;
   hooksRaise?: boolean;
   /**
    * Timeout for each hook call in seconds (null = no limit). Applies on the paths that wait for
-   * their hooks -- `Agent.systemOne`/`predict` and `Router.load`/`Router.predict`. `Router`'s batch
-   * and routing paths dispatch hooks without waiting for a promise, so a limit there is not a
-   * deadline the request can miss.
+   * their hooks -- `Agent.systemOne`/`predict` and `Router.load`/`Router.predict`/`predictBatch`.
+   * `Router.route`/`routeBatch` are synchronous and dispatch `onRoute` without waiting for a
+   * promise, so a limit there is validated but is not a deadline the request can miss.
    */
   hooksTimeout?: number | null;
   /** Per-call token-budget overrides; null = agent config. A start hook may also set them. */
@@ -171,6 +200,12 @@ export interface PredictOptions {
   headMaxLen?: number | null;
   /** predictBatch: cap on states per shared forward pass; null sends them all in one pass. */
   batchSize?: number | null;
+  /**
+   * predictBatch: group similarly sized encoded states inside windows of eight batches so a pass
+   * pads to a shorter maximum (Python `sort_by_length`). Needs a `batchSize` above one and below
+   * the number of states, else it has no effect. Results keep input order.
+   */
+  sortByLength?: boolean;
   /** Minimum confidence threshold in [0.0, 1.0] or per-bucket map. Low confidence answers get `low_confidence: true`. */
   minConfidence?: MinConfidence | null;
   /** Python parity alias for minConfidence. */
@@ -379,7 +414,15 @@ export function toInternal(qdef: QuestionDef): InternalQ {
   const t = qdef["type"] as "choice" | "score" | "noul";
   let crit: unknown = qdef["criteria"];
   if (t === "choice" && Array.isArray(crit)) {
-    crit = Object.fromEntries(crit.map((c: unknown) => [c as string, null]));
+    const map = new Map<unknown, null>();
+    const seen = new Set<string>();
+    for (const c of crit) {
+      const k = String(c);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      map.set(c, null);
+    }
+    crit = map;
   } else if (t === "noul" && crit !== null && crit !== undefined && typeof crit === "object" && !Array.isArray(crit)) {
     crit = Object.fromEntries(Object.entries(crit as Record<string, unknown>).map(([k, v]) => [String(k).toLowerCase(), v]));
   }
@@ -431,7 +474,9 @@ function tokenizerFromHF(tokenizerJson: unknown): TokenizerLike | null {
   };
 }
 
-const r4 = (v: number): number => Math.round(v * 1e4) / 1e4;
+// Python rounds every reported field with `round(x, 4)` (laya/agent.py:1487-1527), which
+// rounds the double's own decimal expansion and breaks a real tie to even. `Math.round(v * 1e4)`
+// disagrees on 632 of 10,015 sampled values -- see `round4` in common.ts for why.
 
 export class Agent extends HookRegistry {
   hooksRaise: boolean;
@@ -469,21 +514,31 @@ export class Agent extends HookRegistry {
     if (opts.binning_map !== undefined) cfg.binning_map = opts.binning_map;
     if (opts.binningMap !== undefined) cfg.binning_map = opts.binningMap;
     this.cfg = cfg;
+    // Python's ONNX agent refuses the layout right after reading the config, before the
+    // temperature shape; `Agent.load` already checked it in the loader, this covers a cfg passed in.
+    refuseUnsupportedOptionLayout(cfg);
     this.maxLen = Number(cfg.max_len ?? 512);
     this.headMaxLen = Number(cfg.head_max_len ?? 192);
     this.tok = opts.tok ?? defaultTokenizer();
     const bmapRaw = cfg.binning_map;
     this.binningMap = bmapRaw !== undefined && bmapRaw !== null ? checkBinningMap(bmapRaw) : null;
-    const raw = (cfg.temperature ?? [1.0, 1.0, 1.0]) as unknown;
+    // `cfg.get("temperature", [1.0, 1.0, 1.0])`: only an absent key defaults; an explicit null is refused below.
+    const raw = (cfg.temperature === undefined ? [1.0, 1.0, 1.0] : cfg.temperature) as unknown;
     this.temperatureRaw = raw;
     // The decode indexes this by question type, so refuse any other shape here, as Python's
     // Agent.__init__ does (#502): a short list silently fell back to 1.0 per missing type.
     if (!Array.isArray(raw) || raw.length !== 3) {
-      throw new Error(`Incompatible model: temperature must be a list of 3 floats, got ${JSON.stringify(raw)}`);
+      // Python: "Incompatible model: %r temperature must be a list of 3 floats, got %r" with
+      // model_id_or_path first. A directly constructed Agent has no id, so it reads as None.
+      throw new Error(
+        `Incompatible model: ${pyRepr(opts.modelIdOrPath ?? null)} temperature must be a list of 3 floats, ` +
+          `got ${pyRepr(raw)}`,
+      );
     }
     const rawList: unknown[] = raw;
     this.temperature = rawList.map((t) => clampTemperature(t));
     this.temperatureByOptionsRaw = (cfg.temperature_by_options ?? {}) as Record<string, unknown>;
+    warnUnreachableTemperatureBuckets(this.temperatureByOptionsRaw, "this checkpoint");
     this.temperatureByOptions = Object.fromEntries(
       Object.entries(this.temperatureByOptionsRaw).map(([k, v]) => [k, clampTemperature(v)]),
     );
@@ -500,7 +555,7 @@ export class Agent extends HookRegistry {
       // `clampTemperature` refuses a bool and installs the neutral 1.0, and `Number(true)` is
       // exactly that 1.0, so comparing the two numbers alone read a JSON `true` as an accepted
       // temperature and loaded it in silence. `false` was reported only because it floats to 0.0.
-      if (typeof rawV !== "boolean" && Number(rawV) === applied) continue;
+      if (!temperatureRejected(rawV, applied)) continue;
       rejected.push(`${name}=${JSON.stringify(rawV) ?? String(rawV)} -> ${applied}`);
     }
     if (rejected.length > 0) {
@@ -509,18 +564,26 @@ export class Agent extends HookRegistry {
           `using ${rejected.join(", ")}. Treat confidence from the affected entries as uncalibrated.`,
       );
     }
-    // Mirrors Agent.__init__ (agent.py): keys normalise to the base subtag, an omitted
-    // temperature defaults to the base raw temperature, and every value is clamped.
+    // Mirrors resolve_lang_temperatures (common.py): keys normalise to the base subtag, a null
+    // entry is an empty override, an omitted temperature defaults to the base raw temperature,
+    // and every clamped/replaced value in the override itself is reported once per language.
     this.langTemperatures = {};
     for (const [l, lc] of Object.entries(opts.lang_temperatures ?? {})) {
       const normL = l.split("-")[0].toLowerCase();
-      const tRaw = lc?.temperature ?? rawList;
-      if (!Array.isArray(tRaw) || tRaw.length !== 3) {
+      if (lc !== null && lc !== undefined && !isPlainDict(lc)) {
         throw new Error(
-          `Language override ${JSON.stringify(l)} temperature must be a list of 3 floats`,
+          `Language override ${JSON.stringify(l)} must be a mapping, got ${Array.isArray(lc) ? "list" : typeof lc}`,
         );
       }
-      const tboRaw: unknown = lc?.temperature_by_options;
+      const entry = lc ?? {};
+      const inherited = entry.temperature === undefined || entry.temperature === null;
+      const tRaw = inherited ? rawList : entry.temperature;
+      if (!Array.isArray(tRaw) || tRaw.length !== 3) {
+        throw new Error(
+          `Language override ${JSON.stringify(l)} temperature must be a list of 3 floats, got ${pyRepr(tRaw)}`,
+        );
+      }
+      const tboRaw: unknown = entry.temperature_by_options;
       // Python: `cfg.get("temperature_by_options") or {}`, then `isinstance(..., dict)`. So a
       // Python-falsy value is an empty override, a dict is kept, and anything else is rejected
       // naming the language. isPlainDict is the module's own mapping test, so a Map, Set or Date
@@ -533,12 +596,60 @@ export class Agent extends HookRegistry {
         );
       }
       const tboDict: Record<string, unknown> = isPlainDict(tboRaw) ? tboRaw : {};
-      this.langTemperatures[normL] = {
-        temperature: [0, 1, 2].map((i) => clampTemperature(tRaw[i])),
-        temperatureByOptions: Object.fromEntries(
-          Object.entries(tboDict).map(([k, v]) => [k, clampTemperature(v)]),
+      warnUnreachableTemperatureBuckets(tboDict, `language override ${pyRepr(l)}`);
+      const temperature = [0, 1, 2].map((i) => clampTemperature(tRaw[i]));
+      const temperatureByOptions = Object.fromEntries(
+        Object.entries(tboDict).map(([k, v]) => [k, clampTemperature(v)]),
+      );
+      // Inherited base temperatures were already reported by the checkpoint loader above.
+      const langEntries: Array<[string, unknown, number]> = [
+        ...(inherited
+          ? []
+          : [0, 1, 2].map(
+              (i) => [`temperature[${i}]`, tRaw[i], temperature[i]] as [string, unknown, number],
+            )),
+        ...Object.entries(tboDict).map(
+          ([k, v]) => [k, v, temperatureByOptions[k]] as [string, unknown, number],
         ),
-      };
+      ];
+      const langRejected = langEntries
+        .filter(([, rawV, applied]) => temperatureRejected(rawV, applied))
+        .map(([name, rawV, applied]) => `${name}=${pyRepr(rawV)} -> ${applied}`);
+      if (langRejected.length > 0) {
+        console.warn(
+          `laya: language override ${pyRepr(l)} ships invalid temperatures or values outside [${TEMP_MIN}, ${TEMP_MAX}]; ` +
+            `using ${langRejected.join(", ")}. Treat confidence from the affected entries as uncalibrated.`,
+        );
+      }
+      this.langTemperatures[normL] = { temperature, temperatureByOptions };
+    }
+    if (opts.calibration !== undefined) this.installCalibration(readCalibrationPayload(opts.calibration));
+  }
+
+  /** Python `calibrate._install_temperatures` plus the binning map, from a validated payload. */
+  private installCalibration(cal: CalibrationPayload): void {
+    this.temperatureRaw = cal.temperature;
+    this.temperature = cal.temperature.map((t) => clampTemperature(t));
+    this.temperatureByOptionsRaw = cal.temperatureByOptions;
+    warnUnreachableTemperatureBuckets(cal.temperatureByOptions, "this calibration JSON");
+    this.temperatureByOptions = Object.fromEntries(
+      Object.entries(cal.temperatureByOptions).map(([k, v]) => [k, clampTemperature(v)]),
+    );
+    (this as { binningMap: BinningMap | null }).binningMap = cal.binningMap;
+    const entries: Array<[string, unknown, number]> = [
+      ...cal.temperature.map((t, i) => [`temperature[${i}]`, t, this.temperature[i]] as [string, unknown, number]),
+      ...Object.entries(cal.temperatureByOptions).map(
+        ([k, v]) => [k, v, this.temperatureByOptions[k]] as [string, unknown, number],
+      ),
+    ];
+    const rejected = entries
+      .filter(([, raw, applied]) => temperatureRejected(raw, applied))
+      .map(([name, raw, applied]) => `${name}=${pyRepr(raw)} -> ${applied}`);
+    if (rejected.length > 0) {
+      console.warn(
+        `laya: calibration temperatures are invalid or outside [${TEMP_MIN}, ${TEMP_MAX}]; ` +
+          `using ${rejected.join(", ")}. Treat confidence from the affected entries as uncalibrated.`,
+      );
     }
   }
 
@@ -562,9 +673,13 @@ export class Agent extends HookRegistry {
     states: unknown[],
     questions: Record<string, QuestionDef>,
     opts: PredictOptions,
+    batched = false,
   ): Promise<SystemOneResult[]> {
     const mcOpt = opts.minConfidence ?? opts.min_confidence;
     const mc = mcOpt !== undefined && mcOpt !== null ? checkMinConfidence(mcOpt) : null;
+    // Python's `predict_batch` validates the cap on the entry line, after the threshold and before
+    // any hook runs; `system_one` takes no `batch_size`, so only the batch entry does it.
+    const batchSize = batched ? checkBatchSize(opts.batchSize) : null;
     const active = defaultsAlreadyRan(opts)
       ? [...this.hooks, ...normaliseHooks(opts.hooks, opts.onPredictStart, opts.onPredictEnd)]
       : composeHooks(this.hooks, opts.hooks, opts.onPredictStart, opts.onPredictEnd);
@@ -607,7 +722,8 @@ export class Agent extends HookRegistry {
         const out = await this._systemOneMany(ctx.states, ctx.questions as Record<string, QuestionDef>, {
           maxLen: ctx.maxLen,
           headMaxLen: ctx.headMaxLen,
-          batchSize: opts.batchSize ?? null,
+          batchSize,
+          sortByLength: batched && opts.sortByLength === true,
           lang: opts.lang ?? null,
         });
         ctx.results = out as unknown as Record<string, unknown>[];
@@ -625,9 +741,7 @@ export class Agent extends HookRegistry {
       ctx.markElapsed();
       if (ctx.results !== null && (!isLongCall(opts) || Array.isArray(ctx.results))) {
         ctx.usage = aggregateUsage(ctx.results);
-        if (mc !== null) {
-          flagLowConfidence(ctx.results as unknown as Record<string, unknown>[], mc);
-        }
+        applyConfidenceGate(ctx.results as unknown as Record<string, unknown>[], mc);
         recordLongResults(opts, ctx);
       }
       try {
@@ -677,7 +791,8 @@ export class Agent extends HookRegistry {
   /**
    * Evaluate one shared question schema over many states. Each chunk of up to `batchSize`
    * states is collated into a single encoder+head forward pass; results align with `states`
-   * by index. (Python `Agent.predict_batch` parity; its `sort_by_length` is not ported.)
+   * by index. With `sortByLength`, states are ordered by their longest encoded question row inside
+   * lookahead windows of eight batches (Python `Agent.predict_batch` parity); results keep input order.
    */
   private async _systemOneMany(
     states: unknown[],
@@ -686,6 +801,7 @@ export class Agent extends HookRegistry {
       maxLen?: number | null;
       headMaxLen?: number | null;
       batchSize?: number | null;
+      sortByLength?: boolean;
       lang?: string | null;
     } = {},
   ): Promise<SystemOneResult[]> {
@@ -704,79 +820,94 @@ export class Agent extends HookRegistry {
       checkQuestion(qid, questions[qid]);
       return toInternal(questions[qid]);
     });
-    const chunkSize =
-      opts.batchSize && opts.batchSize > 0 ? Math.floor(opts.batchSize) : states.length;
+    const chunkSize = opts.batchSize && opts.batchSize > 0 ? opts.batchSize : states.length;
+    const reorder = opts.sortByLength === true && 1 < chunkSize && chunkSize < states.length;
+    // Bound the tokenized lookahead independently of the input size: sort within windows of eight
+    // batches, by each state's longest encoded question row (Python `_infer_batch`).
+    const windowSize = reorder ? chunkSize * 8 : chunkSize;
     const out: SystemOneResult[] = [];
-    for (let start = 0; start < states.length; start += chunkSize) {
-      const chunk = states.slice(start, start + chunkSize);
-      const built = chunk.map((st) => this._encodeItems(st, ids, internals, maxLen, headMaxLen));
-      const collated = collateItems(built.map((b) => b.items), this.tok.padId);
-      if (!collated) throw new Error("no items to collate");
-      const batch: Batch = collated;
-      const { lastHidden } = await this.provider.runEncoder(batch);
-      const { logits, act } = await this.provider.runHead(lastHidden, batch);
-      const rows = chunk.length * ids.length;
-      if (!Array.isArray(logits) || !Array.isArray(act) || logits.length < rows || act.length < rows) {
-        throw new Error("model provider returned fewer output rows than input items");
+    for (let wstart = 0; wstart < states.length; wstart += windowSize) {
+      const part = states.slice(wstart, wstart + windowSize);
+      const encoded = part.map((st) => this._encodeItems(st, ids, internals, maxLen, headMaxLen));
+      const order = part.map((_, i) => i);
+      if (reorder) {
+        const longest = encoded.map((e) => e.items.reduce((m, it) => Math.max(m, it.ids.length), 0));
+        order.sort((a, b) => longest[a] - longest[b]);
       }
-      for (let s = 0; s < chunk.length; s++) {
-        for (let qi = 0; qi < ids.length; qi++) {
-          const r = s * ids.length + qi;
-          const k = built[s].items[qi].markers.length;
-          const logitRow = logits[r] as number[];
-          const actRow = act[r] as number[];
-          if (
-            !Array.isArray(logitRow) || logitRow.length < k ||
-            !Array.isArray(actRow) || actRow.length === 0 ||
-            logitRow.some((v) => !Number.isFinite(v)) || actRow.some((v) => !Number.isFinite(v))
-          ) {
-            throw new Error(`model provider returned invalid output for question ${ids[qi]}`);
+      const windowOut: (SystemOneResult | null)[] = new Array(part.length).fill(null);
+      for (let offset = 0; offset < order.length; offset += chunkSize) {
+        const indices = order.slice(offset, offset + chunkSize);
+        const chunk = indices.map((i) => part[i]);
+        const built = indices.map((i) => encoded[i]);
+        const collated = collateItems(built.map((b) => b.items), this.tok.padId);
+        if (!collated) throw new Error("no items to collate");
+        const batch: Batch = collated;
+        const { lastHidden } = await this.provider.runEncoder(batch);
+        const { logits, act } = await this.provider.runHead(lastHidden, batch);
+        const rows = chunk.length * ids.length;
+        if (!Array.isArray(logits) || !Array.isArray(act) || logits.length < rows || act.length < rows) {
+          throw new Error("model provider returned fewer output rows than input items");
+        }
+        for (let s = 0; s < chunk.length; s++) {
+          for (let qi = 0; qi < ids.length; qi++) {
+            const r = s * ids.length + qi;
+            const k = built[s].items[qi].markers.length;
+            const logitRow = logits[r] as number[];
+            const actRow = act[r] as number[];
+            if (
+              !Array.isArray(logitRow) || logitRow.length < k ||
+              !Array.isArray(actRow) || actRow.length === 0 ||
+              logitRow.some((v) => !Number.isFinite(v)) || actRow.some((v) => !Number.isFinite(v))
+            ) {
+              throw new Error(`model provider returned invalid output for question ${ids[qi]}`);
+            }
           }
         }
-      }
 
-      let row = 0;
-      for (let s = 0; s < chunk.length; s++) {
-        const answers: Record<string, SystemAnswer> = {};
-        for (let qi = 0; qi < ids.length; qi++) {
-          answers[ids[qi]] = this._decodeRow(
-            logits[row] as number[],
-            // The action head is normalised here, at the model boundary, as `laya/agent.py`'s
-            // `_forward` (agent.py:1329) and `laya/onnx_agent.py` (onnx_agent.py:805) do: the decode
-            // layer's contract -- the Java decoder's `actionProbabilities`, and the `act` rows in
-            // `laya-java/fixtures/decode.json` -- is a probability row. Softmaxing it a second time
-            // inside `_decodeRow` reported 0.6899 for the row `[0.9, 0.1]`, where the reference
-            // reports 0.9.
-            softmax((act[row] as number[]) ?? [1, 0]),
-            internals[qi],
-            built[s].items[qi].markers.length,
-            opts.lang ?? null,
-          );
-          row++;
+        let row = 0;
+        for (let s = 0; s < chunk.length; s++) {
+          const answers: Record<string, SystemAnswer> = {};
+          for (let qi = 0; qi < ids.length; qi++) {
+            setOwn(answers, ids[qi], this._decodeRow(
+              logits[row] as number[],
+              // The action head is normalised here, at the model boundary, as `laya/agent.py`'s
+              // `_forward` (agent.py:1329) and `laya/onnx_agent.py` (onnx_agent.py:805) do: the decode
+              // layer's contract -- the Java decoder's `actionProbabilities`, and the `act` rows in
+              // `laya-java/fixtures/decode.json` -- is a probability row. Softmaxing it a second time
+              // inside `_decodeRow` reported 0.6899 for the row `[0.9, 0.1]`, where the reference
+              // reports 0.9.
+              softmax((act[row] as number[]) ?? [1, 0]),
+              internals[qi],
+              built[s].items[qi].markers.length,
+              opts.lang ?? null,
+            ));
+            row++;
+          }
+          // How much of the state actually reached the encoder. Truncation is a token budget, so it
+          // moves with maxLen, headMaxLen and each question's rendered head — a caller cannot infer
+          // it from the length of the state it sent (issue #174, Python #181 parity).
+          const st = built[s].stats;
+          const dropped = st.reduce((a, x) => Math.max(a, x.state_tokens_dropped), 0);
+          // Only when a question actually lost options to the head budget, as Python's
+          // `Agent.predict_batch` does: an answer chosen from 42 distinguishable spans of 58 has a
+          // ceiling the caller cannot otherwise see.
+          const collapsed = collapsedOptions(ids, st);
+          windowOut[indices[s]] = {
+            model: "laya-rl-agent",
+            answers,
+            usage: {
+              input_tokens: built[s].nTokens,
+              output_tokens: 0,
+              state_tokens: st[0]?.state_tokens ?? 0,
+              state_tokens_dropped: dropped,
+              truncated: dropped > 0,
+              truncated_questions: ids.filter((_, qi) => st[qi].truncated),
+              ...(Object.keys(collapsed).length ? { options: collapsed } : {}),
+            },
+          };
         }
-        // How much of the state actually reached the encoder. Truncation is a token budget, so it
-        // moves with maxLen, headMaxLen and each question's rendered head — a caller cannot infer
-        // it from the length of the state it sent (issue #174, Python #181 parity).
-        const st = built[s].stats;
-        const dropped = st.reduce((a, x) => Math.max(a, x.state_tokens_dropped), 0);
-        // Only when a question actually lost options to the head budget, as Python's
-        // `Agent.predict_batch` does: an answer chosen from 42 distinguishable spans of 58 has a
-        // ceiling the caller cannot otherwise see.
-        const collapsed = collapsedOptions(ids, st);
-        out.push({
-          model: "laya-rl-agent",
-          answers,
-          usage: {
-            input_tokens: built[s].nTokens,
-            output_tokens: 0,
-            state_tokens: st[0]?.state_tokens ?? 0,
-            state_tokens_dropped: dropped,
-            truncated: dropped > 0,
-            truncated_questions: ids.filter((_, qi) => st[qi].truncated),
-            ...(Object.keys(collapsed).length ? { options: collapsed } : {}),
-          },
-        });
       }
+      out.push(...(windowOut as SystemOneResult[]));
     }
     return out;
   }
@@ -822,7 +953,7 @@ export class Agent extends HookRegistry {
         : ansRaw,
     );
     if (q.t === "choice") {
-      const keys = Object.keys(q.crit as Record<string, unknown>);
+      const keys = choiceEntries(q.crit).map(([k]) => k);
       let best = 0;
       for (let i = 1; i < p.length; i++) if (p[i] > p[best]) best = i;
       return {
@@ -881,14 +1012,17 @@ export class Agent extends HookRegistry {
    *
    * `opts.maxLen` / `opts.headMaxLen` override the agent config for this call; a start
    * hook may also set `ctx.maxLen` / `ctx.headMaxLen` or call `ctx.skip(results)`.
-   * Python's `sort_by_length` grouping is not ported.
+   * `opts.sortByLength` is Python's `sort_by_length`: states are grouped by encoded length inside
+   * windows of eight batches, needs `batchSize` above one and below `states.length`, and results
+   * keep input order. `batchSize` must be an integer count (`checkBatchSize`); `null`, `0` and a
+   * negative integer mean no cap.
    */
   async predictBatch(
     states: unknown[],
     questions: Record<string, QuestionDef>,
     opts: PredictOptions = {},
   ): Promise<SystemOneResult[]> {
-    return this._predictHooked(states, questions, opts);
+    return this._predictHooked(states, questions, opts, true);
   }
 
   /** Scan overlapping token windows locally and keep each question's strongest answer.
@@ -962,6 +1096,8 @@ export class Agent extends HookRegistry {
       numThreads?: number;
       /** Per-language temperature overrides; see AgentOptions.lang_temperatures. */
       lang_temperatures?: AgentOptions["lang_temperatures"];
+      /** A parsed calibration file; see AgentOptions.calibration. */
+      calibration?: unknown;
       /** Optional commit SHA/branch/tag to fetch; omitted uses the Hub default and existing cache. */
       revision?: string | null;
       /**
@@ -1032,6 +1168,9 @@ export class Agent extends HookRegistry {
         `Incompatible model: tokenizer.json is missing or invalid in ${JSON.stringify(dir)}: ${String(error)}`,
       );
     }
-    return new Agent({ provider, tok, cfg, revision, lang_temperatures: opts?.lang_temperatures });
+    return new Agent({
+      provider, tok, cfg, revision, lang_temperatures: opts?.lang_temperatures, calibration: opts?.calibration,
+      modelIdOrPath: modelDirOrRepo,
+    });
   }
 }

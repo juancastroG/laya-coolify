@@ -191,12 +191,14 @@ check("threshold/fallback_index", decision_fb.tool_index, -1)
 
 # --------------------------------------------------------------- 4b. Threshold Validation & Fail-Closed Behavior
 # Validation of confidence_threshold to [0.0, 1.0]
-for bad_thresh in (-0.1, 1.05, 2.0, True, False, float("nan"), "0.5"):
+for bad_thresh in (-0.1, 1.05, 2.0, True, False, float("nan"), "0.5", 10 ** 400, float("inf")):
     try:
         LayaToolSelector(tools=tools_list, confidence_threshold=bad_thresh)
         FAIL.append(f"threshold_val/bad_{bad_thresh!r}: expected ValueError")
     except ValueError:
         PASS.append(f"threshold_val/rejects_{bad_thresh!r}")
+    except OverflowError as _e:
+        FAIL.append(f"threshold_val/leaked_{bad_thresh!r}: raw OverflowError ({_e})")
 
 check("threshold_val/accepts_zero", LayaToolSelector(tools=tools_list, confidence_threshold=0.0).confidence_threshold, 0.0)
 check("threshold_val/accepts_one", LayaToolSelector(tools=tools_list, confidence_threshold=1.0).confidence_threshold, 1.0)
@@ -285,6 +287,66 @@ except LayaLowConfidenceError:
 selector_nan_fb = LayaToolSelector(tools=tools_list, fallback_tool=fallback_tool, agent=nan_conf_agent)
 dec_nan_fb = selector_nan_fb.select("Query")
 check("fail_closed/nan_confidence_fallback_used", dec_nan_fb.is_fallback, True)
+
+# A per-bucket `min_confidence` map (#394) is accepted by `check_min_confidence` in `__init__`, so
+# `select` has to gate on the threshold of the answer's own bucket. It used to compare the float
+# confidence against the dict and leak `TypeError: '<' not supported between 'float' and 'dict'`.
+# The mock answers carry three probabilities, so their bucket is "choice:3-5".
+map_cases = (
+    ("bucket_pass", {"choice:3-5": 0.80}, 0.95, None),
+    ("bucket_abstain", {"choice:3-5": 0.80}, 0.45, 0.80),
+    ("default_abstain", {"default": 0.60}, 0.45, 0.60),
+    ("bucket_over_default", {"choice:3-5": 0.40, "default": 0.99}, 0.45, None),
+    ("unnamed_bucket", {"choice:2": 0.99}, 0.45, None),
+)
+for label, mc, conf_value, want_threshold in map_cases:
+    map_agent = MockLayaAgent(lambda s, q, c=conf_value: make_mock_response("tool_0", confidence=c))
+    name = "min_conf_map/%s" % label
+    try:
+        dec_map = LayaToolSelector(tools=tools_list, agent=map_agent, min_confidence=mc).select("Query")
+        if want_threshold is None:
+            check("%s_selects" % name, (dec_map.tool_name, dec_map.is_fallback), ("web_search", False))
+        else:
+            FAIL.append("%s: expected LayaLowConfidenceError, selected %r" % (name, dec_map.tool_name))
+    except LayaLowConfidenceError as e:
+        if want_threshold is None:
+            FAIL.append("%s: unexpected LayaLowConfidenceError (%s)" % (name, e))
+        else:
+            check("%s_threshold" % name, e.threshold, want_threshold)
+            check("%s_confidence" % name, e.confidence, conf_value)
+    except TypeError as e:
+        FAIL.append("%s: leaked TypeError (%s)" % (name, e))
+    if want_threshold is not None:
+        try:
+            dec_map_fb = LayaToolSelector(tools=tools_list, agent=map_agent, min_confidence=mc,
+                                          fallback_tool=fallback_tool).select("Query")
+            check("%s_fallback_used" % name, dec_map_fb.is_fallback, True)
+            check_true("%s_fallback_reason" % name,
+                       "below threshold %s" % want_threshold in dec_map_fb.reason, dec_map_fb.reason)
+        except TypeError as e:
+            FAIL.append("%s_fallback: leaked TypeError (%s)" % (name, e))
+
+# The runner applied the map itself and flagged the answer: still the low-confidence path.
+flagged_agent = MockLayaAgent(lambda s, q: {
+    "model": "laya-multilingual",
+    "answers": {"tool_select": dict(make_mock_response("tool_0", confidence=0.45)["answers"]["tool_select"],
+                                    low_confidence=True)},
+})
+try:
+    LayaToolSelector(tools=tools_list, agent=flagged_agent, min_confidence={"choice:3-5": 0.80}).select("Query")
+    FAIL.append("min_conf_map/flagged: expected LayaLowConfidenceError")
+except LayaLowConfidenceError as e:
+    check("min_conf_map/flagged_threshold", e.threshold, 0.80)
+except TypeError as e:
+    FAIL.append("min_conf_map/flagged: leaked TypeError (%s)" % (e,))
+
+# The map is still forwarded to the runner unchanged, so the core gate sees it too.
+fwd_agent = MockLayaAgent(lambda s, q: make_mock_response("tool_0", confidence=0.95))
+try:
+    LayaToolSelector(tools=tools_list, agent=fwd_agent, min_confidence={"choice:3-5": 0.80}).select("Query")
+except TypeError as e:
+    FAIL.append("min_conf_map/forwarded: leaked TypeError (%s)" % (e,))
+check("min_conf_map/forwarded", fwd_agent.calls[-1]["kwargs"].get("min_confidence"), {"choice:3-5": 0.80})
 
 # Fail-closed protects executable call(): never runs tool_0 on missing/malformed/unknown decisions
 tool_exec_counter = {"calls": 0}
@@ -470,17 +532,21 @@ BAD_PROBABILITIES = [
     {"tool_0": {}},
     {"tool_0": True},
     {"tool_0": 0.5, "tool_1": False},
+    {"tool_0": 10 ** 400, "tool_1": 0.05},
+    {"tool_0": float("inf"), "tool_1": 0.05},
+    {"tool_0": float("-inf"), "tool_1": 0.05},
+    {"tool_0": float("nan"), "tool_1": 0.05},
 ]
 
 for _i, _probs in enumerate(BAD_PROBABILITIES):
-    # no fallback: must raise RuntimeError, never leak a raw ValueError/TypeError
+    # no fallback: must raise RuntimeError, never leak a raw ValueError/TypeError/OverflowError
     try:
         LayaToolSelector(tools=tools_list, agent=_probs_agent(_probs)).select("Query")
         FAIL.append(f"badprob/raises_{_i}: expected RuntimeError")
     except RuntimeError as _e:
         check_true(f"badprob/runtimeerror_{_i}",
                    "Malformed probability in decision answer" in str(_e))
-    except (ValueError, TypeError) as _e:
+    except (ValueError, TypeError, OverflowError) as _e:
         FAIL.append(f"badprob/leaked_{_i}: raw {type(_e).__name__} ({_e})")
     # with fallback: must route to the fallback tool, never raise
     try:
@@ -488,8 +554,27 @@ for _i, _probs in enumerate(BAD_PROBABILITIES):
                                 fallback_tool=fallback_tool).select("Query")
         check(f"badprob/fallback_{_i}", _dec.is_fallback, True)
         check(f"badprob/fallback_empty_{_i}", _dec.probabilities, {})
-    except (ValueError, TypeError) as _e:
+    except (ValueError, TypeError, OverflowError) as _e:
         FAIL.append(f"badprob/fallback_leaked_{_i}: raw {type(_e).__name__} ({_e})")
+
+# The same two shapes straight off the wire: JSON's grammar has no double limit, so a 401-digit
+# integer literal parses as an int that overflows float(), and 1e999 parses as inf.
+_original_build_opener_8c = laya.integrations.tools.urllib.request.build_opener
+try:
+    for _tag, _num in (("wide_int", "1" + "0" * 400), ("overflow_exp", "1e999")):
+        _raw = ('{"model": "laya-multilingual", "answers": {"tool_select": {"type": "choice", '
+                '"choice": "tool_0", "confidence": 0.93, "answer_confidence": 0.93, '
+                '"probabilities": {"tool_0": %s, "tool_1": 0.05}}}}' % _num)
+        laya.integrations.tools.urllib.request.build_opener = lambda *a, _r=_raw: _BodyHandler(_r)
+        try:
+            _dec = LayaToolSelector(tools=tools_list, base_url="http://localhost:8000",
+                                    fallback_tool=fallback_tool).select("Query")
+            check(f"badprob/wire_fallback_{_tag}", _dec.is_fallback, True)
+            check(f"badprob/wire_empty_{_tag}", _dec.probabilities, {})
+        except (ValueError, TypeError, OverflowError) as _e:
+            FAIL.append(f"badprob/wire_leaked_{_tag}: raw {type(_e).__name__} ({_e})")
+finally:
+    laya.integrations.tools.urllib.request.build_opener = _original_build_opener_8c
 
 # Numeric probabilities (float, int, or numeric string) must still map to tool names normally.
 _ok_floats = LayaToolSelector(

@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import warnings
+import weakref
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
@@ -45,6 +46,7 @@ from .common import (
     serialize_state,
     temp_bucket,
     temperature_rejected,
+    warn_unreachable_temperature_buckets,
     unpermute_probs,
     uses_parallel_layout,
     window_batch_cap,
@@ -216,6 +218,10 @@ class _InferenceGate:
 # model while other threads may be running their own forward, so the demotion and the restore are
 # serialised. A second request that hits OOM waits here and re-demotes only if it needs to.
 _OOM_FALLBACK_LOCK = threading.Lock()
+# Agents holding a `_cast_once` copy. The copies outlive a request, so they take memory another agent
+# could have used: the first CUDA OOM in the process drops them all and goes back to casting per call.
+_CAST_LOCK = threading.Lock()
+_CAST_AGENTS = weakref.WeakSet()
 _BATCH_AUTOCAST_CACHE = ContextVar("laya_batch_autocast_cache", default=False)
 
 
@@ -263,6 +269,63 @@ def _amp_context(device, dtype, enabled: bool):
     if not enabled:
         return nullcontext()
     return torch.autocast(device_type=device.type, dtype=dtype)
+
+
+def _cast_signature(model, dtype) -> Optional[tuple]:
+    """What a `_cast_once` copy of `model` is valid for, or None when the model itself must run:
+    hooks, replaced forwards and training mode have to see the caller's own modules.
+
+    Runs on every request, so it walks the modules once. An in-place write to a parameter bumps
+    `_version` and `.to(device)` moves its pointer; a write through `p.data` does neither
+    (docs/reference/agent.md).
+    """
+    hooks = torch.nn.modules.module
+    if not isinstance(model, torch.nn.Module) or hooks._global_forward_hooks or hooks._global_forward_pre_hooks:
+        return None
+    signature, stack = [dtype], [model]
+    while stack:
+        attrs = stack.pop().__dict__
+        # A ScriptModule keeps `training` elsewhere, and cannot be copied either.
+        if (attrs.get("training", True) or attrs["_forward_hooks"] or attrs["_forward_pre_hooks"]
+                or "forward" in attrs):
+            return None
+        for p in attrs["_parameters"].values():
+            if p is not None:
+                if p.is_inference():  # no version counter to follow
+                    return None
+                signature += (id(p), p._version, p.data_ptr())
+        for child in attrs["_modules"].values():
+            if child is not None:
+                signature.append(id(child))
+                stack.append(child)
+    return tuple(signature)
+
+
+def _cast_once(module, dtype):
+    """`module` with its linear weights already in the autocast dtype, sharing everything else.
+
+    Autocast casts the same fp32 weights again on every forward. The cast is the same one, so the
+    outputs are too, and `module` keeps its fp32 weights for the CPU retry, export and training.
+    """
+    twin = object.__new__(type(module))
+    twin.__dict__.update(module.__dict__)
+    cast = isinstance(module, (torch.nn.Linear, torch.nn.MultiheadAttention))
+    twin.__dict__["_parameters"] = {
+        name: torch.nn.Parameter(p.detach().to(dtype), requires_grad=False)
+        if cast and p is not None and p.dtype == torch.float32 else p
+        for name, p in module._parameters.items()}
+    twin.__dict__["_modules"] = {name: None if child is None else _cast_once(child, dtype)
+                                 for name, child in module._modules.items()}
+    return twin
+
+
+def _drop_casts() -> None:
+    """Free every agent's copy and stop making them. Requests in flight keep theirs until they end."""
+    with _CAST_LOCK:
+        Agent._keep_cast = False
+        for agent in list(_CAST_AGENTS):
+            agent._cast = None
+        _CAST_AGENTS.clear()
 
 
 def _pad_cuda_compile_batch(batch: Dict, pad_token_id: int) -> Dict:
@@ -499,6 +562,27 @@ def _option_logits(logits, items, offset):
     return [logits[offset + j, : len(item["markers"])] for j, item in enumerate(items)]
 
 
+
+#: Options that only mean something for the classic encoder checkpoints, refused on the vega path
+#: rather than dropped (see `_refuse_classic_only`).
+_CLASSIC_ONLY = ("subfolder", "fast", "compile", "backend", "expected_sha256", "lang_temperatures",
+                 "compile_warmup", "compile_cache", "compile_mode", "onnx_path")
+
+
+def wants_vega(args=(), kwargs=None) -> bool:
+    """Whether a `laya.Agent(...)` / `laya.load(...)` call gets vega: only when it says `vegaml=`
+    (True, a reader such as "4b", a Hub id or a directory). Everything else loads the classic
+    encoder, `convaiinnovations/laya` when no checkpoint is named.
+
+    vega was the default from 0.5.0 to 0.5.13. 0.6.0 made the English encoder the default again:
+    on short English decisions it matched vega with its fitted heads on held-out records (68.4%
+    against 70.0% right, 513 answers) and beat vega without them (55.8%), at a fifth to a tenth of
+    the CPU time and about 1.5 GB less memory. Images, speech, video and long documents still
+    need vega; `laya.Router` sends those to it by itself."""
+    choice = (kwargs or {}).get("vegaml")
+    return choice is not None and choice is not False
+
+
 class Agent(HookRegistry):
     """System 1 decision model runtime: fast, non-autoregressive, calibrated decisions.
 
@@ -522,6 +606,9 @@ class Agent(HookRegistry):
     # The stock forward is also used by lightweight runtimes built with __new__ in tests.
     _fast = None
     _backend = None
+    # (signature, model) of the last `_cast_once` copy; see `_forward_model`.
+    _cast = None
+    _keep_cast = True
     # The checkpoint's `option_layout` (see `uses_parallel_layout`); runtimes built with __new__ are sequential.
     parallel_options = False
     # Scoped CPU-fallback observability: how often _infer's per-request OOM fallback fired
@@ -538,9 +625,10 @@ class Agent(HookRegistry):
         # `laya.Agent(vegaml=True)` builds a VegaAgent: vegaml's engine behind laya's surface.
         # The dispatch is here rather than in a factory so that the one argument is the whole
         # change for a caller, and `isinstance(agent, laya.Agent)` stays true either way.
-        # VegaAgent overrides __new__ itself, so there is no recursion through this branch.
-        vegaml = kwargs.get("vegaml")
-        if vegaml is not None and vegaml is not False and cls is Agent:
+        # VegaAgent overrides __new__ itself, so there is no recursion through this branch. Only an
+        # explicit `vegaml=` dispatches (see `wants_vega`), so `Agent.__new__(Agent)` makes a bare
+        # classic agent.
+        if cls is Agent and wants_vega(args, kwargs):
             from .vega import VegaAgent
             return VegaAgent.__new__(VegaAgent)
         return object.__new__(cls)
@@ -684,7 +772,12 @@ class Agent(HookRegistry):
                 f"(e.g. 'convaiinnovations/laya') or a directory your own training run wrote."
             )
 
-        with open(cfg_path) as f:
+        # `utf-8-sig`: a `rl_agent_config.json` written or re-saved by a Windows editor starts with
+        # a UTF-8 BOM, which the locale default keeps as U+FEFF, so the whole checkpoint was
+        # refused with `Unexpected UTF-8 BOM (decode using utf-8-sig)` -- while
+        # `laya/evidence.py:195` reads the very same artifact. Also pins the encoding, which the
+        # bare `open` left to the platform. A file without a BOM reads identically.
+        with open(cfg_path, encoding="utf-8-sig") as f:
             self.cfg = json.load(f)
         self.parallel_options = uses_parallel_layout(self.cfg)
 
@@ -784,6 +877,10 @@ class Agent(HookRegistry):
         self.temperature = [clamp_temperature(t) for t in self.temperature_raw]
         self.temperature_by_options = {k: clamp_temperature(v)
                                        for k, v in self.temperature_by_options_raw.items()}
+        # `temp_bucket` is the only writer of the lookup key, so an entry under any other name
+        # is never read; the clamp warning below would not say so.
+        warn_unreachable_temperature_buckets(
+            self.temperature_by_options_raw, "this checkpoint", stacklevel=2)
         # Optional histogram-binning map installed by `load_calibration` or fit via
         # `fit_binning`; absent/None means answer_confidence is the temperature-scaled one.
         self.binning_map = None
@@ -926,6 +1023,7 @@ class Agent(HookRegistry):
         name = backends.normalise(name)
         with self._gate.write_lock():
             self.deaccelerate()
+            self._cast = None
             if self._compiled:
                 self.model = self.model._orig_mod
                 self._compiled = False
@@ -958,6 +1056,7 @@ class Agent(HookRegistry):
             return False
         if self._backend is not None:
             self.deaccelerate()
+        self._cast = None  # the fast path keeps its own 16-bit weights
         last = None
         for _attempt in range(2):  # tilelang's JIT cache has been seen to fail once, then succeed
             try:
@@ -990,14 +1089,24 @@ class Agent(HookRegistry):
         be warmed manually. `fast=True` builds its kernels and CUDA graphs per shape bucket on
         first use; calling this before serving moves that cost out of the first requests.
         With the stock forward it is a few ordinary forward passes. `shapes` is a list
-        of (rows, tokens, markers); tokens are capped at the agent's `max_len`. Nothing is
+        of (rows, tokens, markers); tokens are capped at the agent's `max_len`, and markers at
+        the `max_len - 2` positions a row that wide has room for. Nothing is
         returned to or recorded for any caller, and hooks do not run.
         """
         max_len = int(self.cfg.get("max_len", 512))
         fill = self.tok.cls_token_id or 0
         t0 = time.perf_counter()
         for rows, tokens, markers in (self.WARMUP_SHAPES if shapes is None else shapes):
-            tokens = max(markers + 2, min(int(tokens), max_len))
+            # `max_len` is the ceiling this method documents, so it is applied last. `markers + 2`
+            # is a floor, not an override: the marker positions below are 1..markers, so they only
+            # fit a row of at least that width -- and taking the max afterwards let a wide-marker
+            # shape walk straight through the ceiling. Measured on a checkpoint with max_len=64,
+            # `warmup(shapes=[(1, 64, 64)])` submitted 66 tokens and the forward raised
+            # "The expanded size of the tensor (66) must match the existing size (64)".
+            # The markers are narrowed to what the checkpoint can hold first, and the row is then
+            # at least as wide as they need and never wider than `max_len`.
+            markers = max(1, min(int(markers), max_len - 2))
+            tokens = min(max(markers + 2, int(tokens)), max_len)
             self._infer({
                 "input_ids": torch.full((rows, tokens), fill, dtype=torch.long),
                 "attention_mask": torch.ones((rows, tokens), dtype=torch.long),
@@ -1282,6 +1391,30 @@ class Agent(HookRegistry):
         """
         return self.dtype if self._amp_enabled_for(rows) else torch.float32
 
+    def _forward_model(self, autocast: bool):
+        """The module to run: on CUDA under autocast, a copy whose linear weights are cast once."""
+        if (not autocast or not Agent._keep_cast or self.device.type != "cuda" or self._compiled
+                or torch.is_grad_enabled()):
+            return self.model
+        with _CAST_LOCK:
+            signature = _cast_signature(self.model, self.dtype)
+            cast = self._cast
+            if signature is None:
+                self._cast = None
+                return self.model
+            if cast is None or cast[0] != signature:
+                cast = self._cast = None  # free the old copy before making the next
+                try:
+                    cast = self._cast = (signature, _cast_once(self.model, self.dtype))
+                except torch.cuda.OutOfMemoryError:
+                    pass
+                else:
+                    _CAST_AGENTS.add(self)
+            if cast is not None:
+                return cast[1]
+        _drop_casts()
+        return self.model
+
     def _infer(self, b: Dict):
         """Run the forward pass under autocast, degrading gracefully on OOM or unsupported autocast."""
         if "option_ids" in b and (self._fast is not None or self._compiled
@@ -1315,7 +1448,7 @@ class Agent(HookRegistry):
             graph_outputs = self._reduce_overhead and self._fast is None and self.device.type == "cuda"
             step = cuda_graph_step() if graph_outputs else nullcontext()
             with _amp_context(self.device, self.dtype, enabled), dims, step:
-                out = self.model(
+                out = self._forward_model(enabled)(
                     b["input_ids"].to(self.device),
                     b["attention_mask"].to(self.device),
                     b["marker_pos"].to(self.device),
@@ -1361,6 +1494,14 @@ class Agent(HookRegistry):
                     # the model first without that replacement, or the retry would still
                     # execute on the failed CUDA fast path.
                     self.deaccelerate()
+                    # Read once: another agent's OOM can run _drop_casts and clear it meanwhile.
+                    cast = self._cast
+                    if cast is not None:
+                        # The failed forward's traceback still references the copy; no request of
+                        # this agent is in flight here, so empty it rather than only drop it.
+                        for module in cast[1].modules():
+                            module._parameters.clear()
+                    _drop_casts()
                     self.device = torch.device("cpu")
                     self.dtype = torch.float32
                     self.amp_enabled = False
@@ -2032,6 +2173,7 @@ class Agent(HookRegistry):
         if hasattr(self, "model") and self.model is not None:
             del self.model
             self.model = None
+        self._cast = None
         try:
             import gc
             gc.collect()
@@ -2152,7 +2294,10 @@ class Agent(HookRegistry):
         not clamped, they are refused with a `ValueError` naming the field, because an
         out-of-range binning value would move a confidence with nothing to fall back to.
         """
-        with open(path) as f:
+        # `utf-8-sig` and an explicit encoding for the same reason as the checkpoint config above:
+        # a calibration file re-saved by a Windows editor carries a BOM and was refused as broken
+        # JSON, and the bare `open` left the encoding to the platform.
+        with open(path, encoding="utf-8-sig") as f:
             payload = json.load(f)
         apply_calibration_payload(self, payload)
 
@@ -2185,7 +2330,7 @@ if TYPE_CHECKING:  # pragma: no cover - the annotation below is the only use
     from .vega import VegaAgent
 
 
-def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str] = None,
+def load(model_id_or_path: Optional[str] = None, device: Optional[str] = None,
          token: Optional[str] = None, subfolder: Optional[str] = None, fast: bool = False,
          compile: bool = False,
          revision: Optional[str] = None, expected_sha256: Optional[Dict[str, str]] = None,
@@ -2199,8 +2344,9 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
          vegaml: Union[bool, str, None] = None) -> Union[Agent, "ONNXAgent", "VegaAgent"]:
     """Load a Laya agent.
 
-        laya.load(vegaml=True)                                        # vegaml's engine, laya's API
-        laya.load(vegaml="4b")                                        # a larger reader
+        laya.load()                                                   # the English encoder
+        laya.load(vegaml=True)                                        # vega: media, long text, fitting
+        laya.load(vegaml="4b")                                        # vega with a larger reader
 
     `subfolder` picks one checkpoint out of a repo that bundles several:
 
@@ -2218,20 +2364,32 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
     Anything else (a Hub repo id, a local directory) is passed to `Agent` unchanged.
 
     `backend` selects "auto", "eager", "compile", "tilelang" or "onnx". ONNX returns
-    the existing `ONNXAgent`, with `onnx_path` (default "laya.onnx").
+    the existing `ONNXAgent`, with `onnx_path` (default "laya.onnx"); `onnx_path` selects
+    nothing on its own, so passing it without `backend="onnx"` is a `ValueError`.
     Other backends use `Agent`; an explicit backend takes precedence over the legacy flags.
+    The PyTorch-only options (`device`, `fast`, `compile`, `compile_warmup`, `compile_cache`,
+    `compile_mode`) are refused with a `ValueError` alongside "onnx" rather than dropped.
 
     `revision`/`expected_sha256` pin and verify the downloaded artifacts; see `Agent`.
     `hooks` / `on_predict_start` / `on_predict_end` observe or shape every prediction; see
     `laya.hooks`. `calibration` is the same optional JSON path accepted by `Agent`.
     """
     if vegaml is not None and vegaml is not False:
+        # vega asked for by name: the vega branch below would drop a classic-only option, so refuse it.
+        # locals() is still just the arguments here, so every name in _CLASSIC_ONLY is checked.
+        _refuse_classic_only(locals())
+    # vega only when asked for with `vegaml=` (see `wants_vega`); no checkpoint named is English.
+    if model_id_or_path is None:
+        model_id_or_path = "convaiinnovations/laya"
+    if vegaml is not None and vegaml is not False:
         # vegaml's engine behind laya's surface; everything laya-specific below (registry names,
         # ONNX, TileLang, torch.compile) is about ModernBERT checkpoints and does not apply.
         from .vega import VegaAgent
         return VegaAgent(model_id_or_path if model_id_or_path != "convaiinnovations/laya" else None,
                          device=device, token=token, vegaml=vegaml, revision=revision, hooks=hooks,
-                         on_predict_start=on_predict_start, on_predict_end=on_predict_end)
+                         on_predict_start=on_predict_start, on_predict_end=on_predict_end,
+                         hooks_raise=hooks_raise, hooks_concurrent=hooks_concurrent,
+                         hooks_timeout=hooks_timeout)
     # A registry name or alias resolves to the same (repo, subfolder) the Router would
     # pick, instead of being handed to the Hub as a repo id. A caller who spelled out a
     # subfolder is loading that subfolder of whatever repo they named, so the name is only
@@ -2248,7 +2406,41 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
     if backend is not None:
         from .backends import normalise
         backend = normalise(backend)
+    if onnx_path is not None and backend != "onnx":
+        # `onnx_path` is read inside the ONNX branch only, so without `backend="onnx"` it was
+        # silently discarded and a torch `Agent` was built -- which then failed on the weights
+        # file the caller deliberately does not have:
+        # `FileNotFoundError: Incompatible model: 'model.safetensors' not found in ...`, an error
+        # about a file nobody asked for, with nothing pointing at the argument that was ignored.
+        # It already counts as a classic-only option (it suppresses vega), so the one thing left
+        # is to say that it selects nothing by itself.
+        raise ValueError(
+            "onnx_path=%r needs backend='onnx'; on any other backend load() builds a PyTorch "
+            "Agent from the checkpoint's weights and the graph is never read. Pass "
+            "backend='onnx', or drop onnx_path." % (onnx_path,))
     if backend == "onnx":
+        # `ONNXAgent` takes the Hub-side options only, and this branch forwards exactly those, so
+        # every torch-only option used to be accepted here and then dropped -- no error, no
+        # warning, and for `device` not even an attribute to read back. The same values on the
+        # torch path below are checked (`compile_mode` raises, an absent CUDA device warns), and
+        # `device` is the one that can change an answer's cost rather than just being ignored:
+        # the session's execution provider comes from what onnxruntime reports available, so
+        # `device="cpu"` against a CUDA-enabled onnxruntime ran on the GPU in silence. Name the
+        # offenders instead of discarding them. A value equal to the default is not "passed":
+        # `load()` has no sentinels, so only a value the caller can only have chosen counts.
+        torch_only = [name for name, value, default in (("device", device, None),
+                                                        ("fast", fast, False),
+                                                        ("compile", compile, False),
+                                                        ("compile_warmup", compile_warmup, True),
+                                                        ("compile_cache", compile_cache, False),
+                                                        ("compile_mode", compile_mode, "default"))
+                      if value != default]
+        if torch_only:
+            raise ValueError(
+                "backend='onnx' does not accept %s: these configure the PyTorch runtime "
+                "(torch.compile, the TileLang fast path, the torch device) and onnxruntime "
+                "uses none of them -- it picks its own execution provider. Drop them, or load "
+                "this checkpoint without backend='onnx'." % ", ".join(torch_only))
         from .onnx_agent import ONNXAgent
         return ONNXAgent(model_id_or_path, onnx_path=onnx_path or "laya.onnx",
                          token=token, subfolder=subfolder, revision=revision, expected_sha256=expected_sha256,
@@ -2264,3 +2456,18 @@ def load(model_id_or_path: str = "convaiinnovations/laya", device: Optional[str]
                  hooks=hooks, on_predict_start=on_predict_start, on_predict_end=on_predict_end,
                  hooks_raise=hooks_raise, hooks_concurrent=hooks_concurrent,
                  hooks_timeout=hooks_timeout, calibration=calibration, **options)
+
+
+def _refuse_classic_only(options) -> None:
+    """Refuse a classic-only option on the vega path rather than drop it: vega uses none of them, and
+    a caller whose `expected_sha256` vanished would believe a download was verified that never was.
+    A value equal to the classic default does not count as passed."""
+    import inspect
+
+    signature = inspect.signature(Agent.__init__).parameters
+    # onnx_path belongs to load(backend="onnx") rather than Agent; its default there is None.
+    passed = [k for k in _CLASSIC_ONLY
+              if k in options and options[k] != (signature[k].default if k in signature else None)]
+    if passed:
+        raise ValueError("vega does not use classic-encoder options (got %s); pass vegaml=False to load "
+                         "the classic encoder, or leave them out" % ", ".join(passed))

@@ -445,3 +445,92 @@ describe("lang/all-caps routing", () => {
     expect(analyse("quero cancelar o pedido MON DES EST LA por favor").language).toBe("pt");
   });
 });
+
+describe("lang/short unaccented Spanish & Portuguese", () => {
+  it.each<[string, string]>([
+    ["es", "no puedo entrar a mi cuenta"],
+    ["es", "como hago para pedir un reembolso?"],
+    ["es", "como actualizo mis datos?"],
+    ["es", "estoy esperando desde ayer una respuesta"],
+    ["pt", "como faco para reembolsar?"],
+    ["pt", "qual o prazo de entrega amanha?"],
+    ["pt", "eles ainda nao fizeram o estorno"],
+  ])("names %s and keeps mixed English-template tickets off English: %s", (lang, text) => {
+    expect(guessLatinLanguage(text)).toBe(lang);
+    expect(isEnglish(text)).toBe(false);
+    const mixed = { header: "Customer support ticket received from web form", body: text };
+    expect(new Router().route(mixed, {}).model).toBe("multilingual");
+  });
+
+  it("keeps Italian elided qual as Italian", () => {
+    expect(guessLatinLanguage("qual è l'ultima notizia da rete quattro")).toBe("it");
+  });
+
+  it.each([
+    "Please send me the MIS report before tomorrow morning",
+    "I ate lunch and did not spend a dime on the trip",
+    "Do me a favor and check the solo plan settings",
+  ])("keeps English controls English: %s", (text) => {
+    expect(isEnglish(text)).toBe(true);
+    expect(new Router().route(text, {}).model).toBe("english");
+  });
+});
+
+describe("lang/combining-class marks in non-Latin words", () => {
+  it("keeps zero-ccc Indic vowel signs (p0411/devanagari_matras) inside non-Latin words", () => {
+    // U+0941 DEVANAGARI VOWEL SIGN U is category Mn with canonical combining class 0, so Python
+    // keeps it as part of each two-character word "मु" rather than skipping it.
+    const state = "please call मु मु मु मु मु मु now";
+    const got = analyse(state);
+    expect(got.script).toBe("devanagari");
+    expect(got.isEnglish).toBe(false);
+    expect(got.language).toBeNull();
+    expect(new Router().route(state, {}).model).toBe("multilingual");
+  });
+
+  it("still skips non-zero-ccc combining accents so capitalized names do not split", () => {
+    // U+0301 COMBINING ACUTE ACCENT has canonical combining class 230; skipping it keeps
+    // "Владимир" one capitalized run (discarded) instead of splitting out lowercase "мир".
+    const state = "please call Влади\u0301мир about the order";
+    const got = analyse(state);
+    expect(got.script).toBe("latin");
+    expect(got.isEnglish).toBe(true);
+    expect(new Router().route(state, {}).model).toBe("english");
+  });
+});
+
+// Caseless scripts (Thai, CJK, Hangul, Arabic) equal their own `toUpperCase()`, so run-level
+// acronym checks must follow Python's `str.isupper()` (#1681). Expectations from Python on main.
+describe("lang/caseless words are not all-caps acronyms", () => {
+  it("does not blank a Thai word as if it were an acronym", () => {
+    const a = analyse("los\npor\nสวัสดี\ncancelar\nDES");
+    expect(a.language).toBe("es");
+    expect(a.isEnglish).toBe(false);
+  });
+
+  it("does not count a five-letter Japanese word as a word-length capital run", () => {
+    const a = analyse("pour\nde\nİstanbul\nEST\nhelp\nこんにちは");
+    expect(a.language).toBeNull();
+    expect(a.isEnglish).toBe(true);
+  });
+
+  it("does not treat a Hangul word as an all-caps run", () => {
+    const a = analyse("hello\npedido\nle\n안녕하세요\nCOM\ne-mail");
+    expect(a.language).toBeNull();
+    expect(a.isEnglish).toBe(true);
+  });
+
+  it("does not treat an Arabic word as an all-caps run and routes English", () => {
+    const state = "EST, LA, EST, the, o, don't, nicht, مرحبا";
+    const a = analyse(state);
+    expect(a.language).toBe("en");
+    expect(a.isEnglish).toBe(true);
+    expect(new Router().route(state, {}).model).toBe("english");
+  });
+
+  it("still blanks real uppercase acronyms", () => {
+    const a = analyse("Please look at this\nMON DES EST LA");
+    expect(a.language).toBe("en");
+    expect(a.isEnglish).toBe(true);
+  });
+});

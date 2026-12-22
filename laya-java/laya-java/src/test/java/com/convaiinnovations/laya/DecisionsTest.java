@@ -7,11 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
@@ -61,13 +65,20 @@ final class DecisionsTest {
         List<DynamicTest> tests = new ArrayList<>();
         int choices = 0;
         int scores = 0;
+        int bigScores = 0;
         int nouls = 0;
         for (Object raw : section("schemas")) {
             Map<String, Object> one = map(raw);
             for (Object planned : (List<?>) one.get("plan")) {
-                switch ((String) map(planned).get("kind")) {
+                Map<String, Object> fieldPlan = map(planned);
+                switch ((String) fieldPlan.get("kind")) {
                     case "choice": choices++; break;
-                    case "score": scores++; break;
+                    case "score":
+                        scores++;
+                        if (fieldPlan.get("minimum") instanceof BigInteger) {
+                            bigScores++;
+                        }
+                        break;
                     default: nouls++; break;
                 }
             }
@@ -119,10 +130,11 @@ final class DecisionsTest {
         }
         final int c = choices;
         final int s = scores;
+        final int bs = bigScores;
         final int n = nouls;
-        assertTrue(c >= 10 && s >= 8 && n >= 5,
+        assertTrue(c >= 10 && s >= 8 && bs >= 2 && n >= 5,
                 () -> "the three question kinds are the whole mapping and this reaches "
-                        + c + " choice, " + s + " score, " + n + " noul");
+                        + c + " choice, " + s + " score (" + bs + " BigInteger), " + n + " noul");
         return tests;
     }
 
@@ -132,13 +144,20 @@ final class DecisionsTest {
     @DisplayName("every recorded answer projects onto the schema's own values")
     List<DynamicTest> projectionsMatch() {
         List<DynamicTest> tests = new ArrayList<>();
+        Set<String> cases = new LinkedHashSet<>();
         int nulled = 0;
         int omitted = 0;
+        int bigValues = 0;
         for (Object raw : section("projections")) {
             Map<String, Object> one = map(raw);
+            String caseId = (String) one.get("case");
+            cases.add(caseId);
             Map<String, Object> recorded = map(one.get("answers"));
             Map<String, Object> expected = map(one.get("values"));
             for (Map.Entry<String, Object> entry : expected.entrySet()) {
+                if (entry.getValue() instanceof BigInteger) {
+                    bigValues++;
+                }
                 if (entry.getValue() == null
                         && Boolean.TRUE.equals(map(recorded.get(entry.getKey()))
                                 .get("low_confidence"))) {
@@ -146,7 +165,7 @@ final class DecisionsTest {
                 }
             }
             omitted += map(map(one.get("schema")).get("properties")).size() - expected.size();
-            tests.add(dynamicTest((String) one.get("case"), () -> {
+            tests.add(dynamicTest(caseId, () -> {
                 Map<String, Answer> answers = answers(recorded);
                 Decisions.Plan plan = Decisions.plan(map(one.get("schema")));
                 // The reference reads `low_confidence` off the answer dict. On this side the
@@ -171,9 +190,29 @@ final class DecisionsTest {
         }
         final int flagged = nulled;
         final int missing = omitted;
+        final int big = bigValues;
         assertTrue(flagged >= 3, () -> "a low-confidence answer projects to null and only "
                 + flagged + " case(s) reach that");
         assertTrue(missing >= 1, () -> "an unanswered field is omitted and no case reaches that");
+        assertTrue(big >= 2, () -> "out-of-long score projections must be exercised, reached "
+                + big);
+        List<String> requiredUnusable = List.of(
+                "noul-nan-is-omitted",
+                "noul-posinf-is-omitted",
+                "noul-neginf-is-omitted",
+                "score-nan-without-probabilities-is-omitted",
+                "score-posinf-without-probabilities-is-omitted",
+                "score-neginf-without-probabilities-is-omitted",
+                "score-nan-probability-is-omitted",
+                "score-inf-probability-is-omitted",
+                "score-null-probability-is-omitted",
+                "score-sparse-probability-keys",
+                "score-non-canonical-probability-keys-only-is-omitted",
+                "score-negative-canonical-probability-key-is-omitted",
+                "score-sparse-tie-takes-earliest-index");
+        assertTrue(cases.containsAll(requiredUnusable),
+                () -> "missing unusable/sparse projection cases in structured.json: "
+                        + requiredUnusable.stream().filter(c -> !cases.contains(c)).toList());
         return tests;
     }
 
@@ -457,30 +496,16 @@ final class DecisionsTest {
     }
 
     @Test
-    @DisplayName("a score answer that is not finite is refused, not narrowed into the range")
-    void nonFiniteScoreIsRefused() {
+    @DisplayName("a non-finite score is omitted when probabilities are empty, and ignored when probabilities decide")
+    void nonFiniteScoreIsOmittedOrIgnored() {
         Map<String, Object> schema = Map.of("type", "object", "properties",
                 new LinkedHashMap<>(Map.of("n",
                         Map.of("type", "integer", "minimum", 1L, "maximum", 3L))));
-        // `(long)` on a non-finite double is a silent narrowing that -Werror -Xlint:all cannot
-        // see: NaN becomes 0 and +Infinity becomes Long.MAX_VALUE, so `minimum + level`
-        // projected 1 for a NaN and -9223372036854775808 for an infinity onto a field declared
-        // 1..3 -- measured, and with no exception and nothing in the Decision saying so.
-        // CPython refuses both: `ValueError: cannot convert float NaN to integer` and
-        // `OverflowError: cannot convert float infinity to integer`. Reached only when
-        // `probabilities` is empty; otherwise the argmax path runs and the score is unused.
-        for (Map.Entry<String, Double> bad : new LinkedHashMap<>(Map.of(
-                "nan", Double.NaN,
-                "inf", Double.POSITIVE_INFINITY,
-                "-inf", Double.NEGATIVE_INFINITY)).entrySet()) {
+        for (double bad : new double[] {Double.NaN, Double.POSITIVE_INFINITY,
+                Double.NEGATIVE_INFINITY}) {
             Map<String, Answer> answers = Map.of("n",
-                    new Answer.Score(bad.getValue(), Map.of(), Map.of(), 0.9, 0.9, 0.2));
-            IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
-                    () -> Decisions.answersToJson(answers, schema), bad.getKey());
-            assertEquals("n is a score field, so its score must be finite and is " + bad.getKey(),
-                    refused.getMessage());
-            assertFalse(refused instanceof SchemaException,
-                    "the schema is fine; the answer is not");
+                    new Answer.Score(bad, Map.of(), Map.of(), 0.9, 0.9, 0.2));
+            assertEquals(Map.of(), Decisions.answersToJson(answers, schema));
         }
         // The finite path is untouched, including Python's half-to-even at 2.5 -> level 2.
         assertEquals(Map.of("n", 3L), Decisions.answersToJson(
@@ -531,6 +556,128 @@ final class DecisionsTest {
         }
     }
 
+    @Test
+    @DisplayName("decide and decideBatch validate minConfidence after schema/questions and "
+            + "before planning or predicting")
+    void minConfidenceValidatedBeforePlanningAndPredicting() {
+        // Recorded in `fixtures/confidence_gate.json` (from `laya.confidence.check_min_confidence`).
+        Map<String, String> gateRefusals = new LinkedHashMap<>();
+        for (Object raw : (List<?>) Fixtures.load("confidence_gate.json").get("refusals")) {
+            Map<String, Object> one = map(raw);
+            gateRefusals.put((String) one.get("input"), (String) one.get("error"));
+        }
+        String badScalarMsg = gateRefusals.get("1.5");
+        String badMapValueMsg = gateRefusals.get("{'choice:2': 2.0}");
+        // Measured against Python (`PYTHONPATH="$PWD" /tmp/laya-py312/bin/python -c "..."` calling
+        // `laya.structured.decide(Boom(), "s", valid_schema, min_confidence={"bogus": 0.5})` and
+        // `decide_batch(Boom(), ["s"], valid_schema, min_confidence={"bogus": 0.5})`). The fixture's
+        // map-key case uses an int key `{1: 0.5}` which cannot be expressed as `Map<String, ...>`.
+        String badMapKeyMsg =
+                "min_confidence map keys must be a bucket like 'choice:3-5' or 'default', got 'bogus'";
+        // Recorded in `fixtures/structured.json` (`arguments`) and verified with Python
+        // `decide(Boom(), "s", valid_schema, questions=qs, min_confidence=1.5)`.
+        String exactlyOneMsg = "pass exactly one of schema= or questions=";
+
+        Map<String, Object> validSchema = Map.of("type", "object", "properties",
+                new LinkedHashMap<>(Map.of("ok", Map.of("type", "boolean"))));
+        Map<String, Object> invalidSchema = Map.of("type", "string");
+        Map<String, Question> questions = Map.of("ok", Question.noul("Is it?"));
+
+        AtomicInteger predictCalls = new AtomicInteger();
+        Predictor runner = (state, asked) -> {
+            predictCalls.incrementAndGet();
+            throw new AssertionError("Predictor.predict must not be called");
+        };
+        AtomicInteger batchCalls = new AtomicInteger();
+        BatchPredictor batchRunner = (states, asked) -> {
+            batchCalls.incrementAndGet();
+            throw new AssertionError("BatchPredictor.predictBatch must not be called");
+        };
+
+        // (a) Invalid scalar thresholds: 1.5 and NaN.
+        IllegalArgumentException scalarDecide = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", validSchema, null, 1.5));
+        assertEquals(badScalarMsg, scalarDecide.getMessage());
+
+        IllegalArgumentException scalarBatch = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decideBatch(batchRunner, List.of("s"), validSchema, null, 1.5));
+        assertEquals(badScalarMsg, scalarBatch.getMessage());
+
+        IllegalArgumentException nanDecide = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", validSchema, null, Double.NaN));
+        assertEquals("min_confidence must be a float in [0.0, 1.0], got NaN",
+                nanDecide.getMessage());
+
+        IllegalArgumentException nanBatch = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decideBatch(batchRunner, List.of("s"), validSchema, null,
+                        Double.NaN));
+        assertEquals("min_confidence must be a float in [0.0, 1.0], got NaN",
+                nanBatch.getMessage());
+
+        // (b) Invalid map key ("bogus").
+        IllegalArgumentException mapKeyDecide = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", validSchema, null, Map.of("bogus", 0.5)));
+        assertEquals(badMapKeyMsg, mapKeyDecide.getMessage());
+
+        IllegalArgumentException mapKeyBatch = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decideBatch(batchRunner, List.of("s"), validSchema, null,
+                        Map.of("bogus", 0.5)));
+        assertEquals(badMapKeyMsg, mapKeyBatch.getMessage());
+
+        // (c) Invalid map value (2.0).
+        IllegalArgumentException mapValDecide = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", validSchema, null, Map.of("choice:2", 2.0)));
+        assertEquals(badMapValueMsg, mapValDecide.getMessage());
+
+        IllegalArgumentException mapValBatch = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decideBatch(batchRunner, List.of("s"), validSchema, null,
+                        Map.of("choice:2", 2.0)));
+        assertEquals(badMapValueMsg, mapValBatch.getMessage());
+
+        // (d) Invalid schema + invalid threshold: min_confidence error wins over SchemaException,
+        // matching Python `decide(Boom(), "s", {"type": "string"}, min_confidence=...)`.
+        IllegalArgumentException badSchemaScalarDecide = assertThrows(
+                IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", invalidSchema, null, 1.5));
+        assertFalse(badSchemaScalarDecide instanceof SchemaException);
+        assertEquals(badScalarMsg, badSchemaScalarDecide.getMessage());
+
+        IllegalArgumentException badSchemaMapDecide = assertThrows(
+                IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", invalidSchema, null, Map.of("bogus", 0.5)));
+        assertFalse(badSchemaMapDecide instanceof SchemaException);
+        assertEquals(badMapKeyMsg, badSchemaMapDecide.getMessage());
+
+        IllegalArgumentException badSchemaMapBatch = assertThrows(
+                IllegalArgumentException.class,
+                () -> Decisions.decideBatch(batchRunner, List.of("s"), invalidSchema, null,
+                        Map.of("bogus", 0.5)));
+        assertFalse(badSchemaMapBatch instanceof SchemaException);
+        assertEquals(badMapKeyMsg, badSchemaMapBatch.getMessage());
+
+        // (e) Both or neither of schema/questions still wins over a bad threshold.
+        IllegalArgumentException bothScalarDecide = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", validSchema, questions, 1.5));
+        assertEquals(exactlyOneMsg, bothScalarDecide.getMessage());
+
+        IllegalArgumentException neitherMapDecide = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decide(runner, "s", null, null, Map.of("bogus", 0.5)));
+        assertEquals(exactlyOneMsg, neitherMapDecide.getMessage());
+
+        IllegalArgumentException bothScalarBatch = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decideBatch(batchRunner, List.of("s"), validSchema, questions,
+                        1.5));
+        assertEquals(exactlyOneMsg, bothScalarBatch.getMessage());
+
+        IllegalArgumentException neitherMapBatch = assertThrows(IllegalArgumentException.class,
+                () -> Decisions.decideBatch(batchRunner, List.of("s"), null, null,
+                        Map.of("bogus", 0.5)));
+        assertEquals(exactlyOneMsg, neitherMapBatch.getMessage());
+
+        assertEquals(0, predictCalls.get(), "Predictor must never be called on invalid inputs");
+        assertEquals(0, batchCalls.get(), "BatchPredictor must never be called on invalid inputs");
+    }
+
     // ------------------------------------------------------------------ fixture decoding
 
     /** Every recorded answer as the typed record. */
@@ -548,7 +695,7 @@ final class DecisionsTest {
         Map<String, Double> probabilities = new LinkedHashMap<>();
         if (recorded.get("probabilities") != null) {
             map(recorded.get("probabilities"))
-                    .forEach((k, v) -> probabilities.put(k, number(v)));
+                    .forEach((k, v) -> probabilities.put(k, v == null ? null : number(v)));
         }
         switch ((String) recorded.get("type")) {
             case "noul":
@@ -568,7 +715,18 @@ final class DecisionsTest {
 
     /** An absent number is NaN, never zero: "no usable confidence" is not "a confidence of 0". */
     private static double number(Object value) {
-        return value == null ? Double.NaN : ((Number) value).doubleValue();
+        if (value == null) {
+            return Double.NaN;
+        }
+        if (value instanceof String s) {
+            return switch (s) {
+                case "nan" -> Double.NaN;
+                case "inf" -> Double.POSITIVE_INFINITY;
+                case "-inf" -> Double.NEGATIVE_INFINITY;
+                default -> throw new IllegalArgumentException("unexpected numeric token: " + s);
+            };
+        }
+        return ((Number) value).doubleValue();
     }
 
     /**

@@ -46,6 +46,36 @@ function pyJson(v: unknown): string | undefined {
   }
   return undefined;
 }
+// Python's round(x, 4) rounds the exact binary value of the double, breaking a tie to the even
+// digit. Math.round instead rounds `x * 10000`, which differs in two ways: it breaks a tie away
+// from zero, and the multiplication invents a tie where the double is not one. Both are reachable
+// from a ratio of small counts. 1 diacritic in 32 characters is 0.03125 exactly, and Python
+// reports 0.0312 where Math.round reported 0.0313. 1 in 4000 is 0.00025 only to the decimal
+// reader -- the double is 0.0002500000000000000052, above the halfway point, so Python reports
+// 0.0003 while `0.00025 * 10000` lands on 2.5 exactly and a tie rule would report 0.0002. So the
+// digits are taken from the double's own decimal expansion, where "tie" means what it means to
+// Python, and only a real tie consults the parity of the digit before it.
+export function round4(x: number): number {
+  // 20 fraction digits is not the whole expansion, and `toFixed` ROUNDS at the digit it stops on,
+  // so a double whose deciding digits sit past position 20 arrives here already rounded into a
+  // clean tie. 0.00005 is 0.000050000000000000002396..., above the halfway point, but
+  // `toFixed(20)` renders it "0.00005000000000000000": the tail reads as empty, the tie test takes
+  // the parity branch, and the answer is 0 where Python says 0.0001. The 0.00025 case in the
+  // comment above only survives because its deciding digits land ON position 20 and `toFixed`
+  // rounds them up into view. 100 is `toFixed`'s maximum and covers the full expansion of any
+  // double this is asked about, so "tie" is decided by the number rather than by a prefix of it.
+  const [whole, fraction = ""] = x.toFixed(100).split(".");
+  const kept = Number(whole + fraction.slice(0, 4).padEnd(4, "0"));
+  const rest = fraction.slice(4);
+  const first = rest.charAt(0);
+  const tail = rest.slice(1).replace(/0+$/, "");
+  if (first > "5" || (first === "5" && (tail.length > 0 || kept % 2 === 1))) {
+    return (kept + 1) / 10000;
+  }
+  return kept / 10000;
+}
+
+
 export function serializeState(state: unknown): string {
   if (typeof state === "string") return state;
   return pyJson(state) ?? String(state);
@@ -60,11 +90,44 @@ export function serializeState(state: unknown): string {
 export function renderCriterion(v: unknown): string {
   return typeof v === "string" ? v : pyJson(v) ?? String(v);
 }
+function pyStr(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "True" : "False";
+  if (v === null || v === undefined) return "None";
+  if (typeof v === "number") {
+    if (Number.isNaN(v)) return "nan";
+    if (v === Infinity) return "inf";
+    if (v === -Infinity) return "-inf";
+    return Number.isInteger(v) ? String(v) : pyNumber(v);
+  }
+  return String(v);
+}
+function choiceRawEntries(crit: unknown): [unknown, unknown][] {
+  if (crit instanceof Map) {
+    return Array.from(crit.entries());
+  }
+  if (Array.isArray(crit)) {
+    const seen = new Set<string>();
+    const out: [unknown, unknown][] = [];
+    for (const c of crit) {
+      const k = String(c);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push([c, null]);
+    }
+    return out;
+  }
+  return Object.entries((crit ?? {}) as Record<string, unknown>);
+}
+export function choiceEntries(crit: unknown): [string, unknown][] {
+  return choiceRawEntries(crit).map(([k, v]) => [String(k), v]);
+}
 export function renderOptions(q: InternalQ): string[] {
   if (q.t === "choice") {
-    const crit = q.crit as Record<string, unknown>;
-    return Object.entries(crit).map(([k, v]) =>
-      v === null || v === undefined || v === "" ? k : `${k}: ${renderCriterion(v)}`);
+    return choiceRawEntries(q.crit).map(([k, v]) => {
+      const label = pyStr(k);
+      return v === null || v === undefined || v === "" ? label : `${label}: ${renderCriterion(v)}`;
+    });
   }
   if (q.t === "score") {
     return (q.crit as unknown[]).map((c, i) => `level ${i}: ${renderCriterion(c)}`);
@@ -188,6 +251,11 @@ export function sequenceWithState(prefix: QuestionPrefix, stateIds: number[], se
     },
   };
 }
+/** Define an own enumerable data property so keys like `"__proto__"` are kept rather than invoking the prototype setter. */
+export function setOwn<T>(obj: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 /** The questions whose options no longer have a token span each, keyed by question id.
  *
  * `total` is what the question defines, not the number of markers that reached the sequence, so a
@@ -199,8 +267,8 @@ export function collapsedOptions(qids: string[],
   const out: Record<string, OptionStats> = {};
   qids.forEach((qid, i) => {
     const s = stats[i]?.options;
-    if (s && s.distinct < s.total) out[qid] = { total: s.total, distinct: s.distinct,
-      tokens_per_option: s.tokens_per_option };
+    if (s && s.distinct < s.total) setOwn(out, qid, { total: s.total, distinct: s.distinct,
+      tokens_per_option: s.tokens_per_option });
   });
   return out;
 }
@@ -245,6 +313,212 @@ export function answerConfidence(p: number[]): number {
 }
 
 /**
+ * NumPy's pairwise summation (`pairwise_sum_DOUBLE` in `numpy/_core/src/umath/loops_utils.h.src`):
+ * blocks of `< 8` elements sum left-to-right, blocks of `<= 128` elements use 8 unrolled
+ * accumulators reduced in a balanced binary tree followed by any tail elements, and larger
+ * blocks split recursively at `floor(n / 2)` rounded down to a multiple of 8.
+ */
+function pairwiseSum(values: readonly number[], start: number, n: number): number {
+  if (n < 8) {
+    let res = 0.0;
+    for (let i = 0; i < n; i++) {
+      res += values[start + i];
+    }
+    return res;
+  }
+  if (n <= 128) {
+    let r0 = values[start];
+    let r1 = values[start + 1];
+    let r2 = values[start + 2];
+    let r3 = values[start + 3];
+    let r4 = values[start + 4];
+    let r5 = values[start + 5];
+    let r6 = values[start + 6];
+    let r7 = values[start + 7];
+    let i = 8;
+    for (; i <= n - 8; i += 8) {
+      r0 += values[start + i];
+      r1 += values[start + i + 1];
+      r2 += values[start + i + 2];
+      r3 += values[start + i + 3];
+      r4 += values[start + i + 4];
+      r5 += values[start + i + 5];
+      r6 += values[start + i + 6];
+      r7 += values[start + i + 7];
+    }
+    let res = ((r0 + r1) + (r2 + r3)) + ((r4 + r5) + (r6 + r7));
+    for (; i < n; i++) {
+      res += values[start + i];
+    }
+    return res;
+  }
+  const n2 = Math.floor(n / 2);
+  const mid = n2 - (n2 % 8);
+  return pairwiseSum(values, start, mid) + pairwiseSum(values, start + mid, n - mid);
+}
+
+/**
+ * Expected Calibration Error across confidence bins (#1705).
+ *
+ * Bit-for-bit port of Python `laya.common.ece_score`:
+ * - `bins` must be an integer >= 1 (booleans, non-integers, NaN, and values < 1 throw with
+ *   Python's `bins must be an integer of at least 1, got <repr>` message).
+ * - `conf` and `correct` must have equal length; a mismatch throws an `Error` (in Python,
+ *   numpy raises a boolean-index length mismatch `IndexError` as soon as any bin is non-empty;
+ *   checking up front rejects mismatched lengths consistently, including empty vs non-empty).
+ * - Empty inputs return `NaN`.
+ * - Bin edges match `np.linspace(0, 1, bins + 1)` (`step = 1 / bins`, `edges[k] = k * step`,
+ *   with `edges[bins] = 1.0`). Bin 0 is `[lo, hi]`; subsequent bins are `(lo, hi]`.
+ * - Bin means use NumPy's pairwise summation so results match bit for bit. `correct` entries
+ *   may be booleans or numbers (booleans map to `1.0` / `0.0`).
+ */
+export function eceScore(
+  conf: readonly number[],
+  correct: readonly (number | boolean)[],
+  bins: number = 15,
+): number {
+  if (typeof bins !== "number" || !Number.isInteger(bins) || bins < 1) {
+    throw new Error(`bins must be an integer of at least 1, got ${pyRepr(bins)}`);
+  }
+  const n = conf.length;
+  if (n !== correct.length) {
+    throw new Error(`conf and correct must have the same length, got ${n} and ${correct.length}`);
+  }
+  if (n === 0) {
+    return NaN;
+  }
+  const step = 1.0 / bins;
+  const edges = new Array<number>(bins + 1);
+  for (let k = 0; k < bins; k++) {
+    edges[k] = k * step;
+  }
+  edges[bins] = 1.0;
+
+  let e = 0.0;
+  const selConf: number[] = [];
+  const selCorr: number[] = [];
+  for (let i = 0; i < bins; i++) {
+    const lo = edges[i];
+    const hi = edges[i + 1];
+    selConf.length = 0;
+    selCorr.length = 0;
+    for (let j = 0; j < n; j++) {
+      const c = conf[j];
+      if ((i === 0 ? c >= lo : c > lo) && c <= hi) {
+        selConf.push(c);
+        const y = correct[j];
+        selCorr.push(typeof y === "boolean" ? (y ? 1.0 : 0.0) : y);
+      }
+    }
+    const m = selConf.length;
+    if (m > 0) {
+      const frac = m / n;
+      const confMean = pairwiseSum(selConf, 0, m) / m;
+      const corrMean = pairwiseSum(selCorr, 0, m) / m;
+      e += frac * Math.abs(confMean - corrMean);
+    }
+  }
+  return e;
+}
+
+/**
+ * Python's builtin `sum()` over floats as CPython 3.12 computes it (`builtin_sum_impl` in
+ * `Python/bltinmodule.c`): Neumaier compensated summation, not a plain left-to-right add.
+ */
+function pythonSum(values: readonly number[]): number {
+  let f = 0.0;
+  let c = 0.0;
+  for (let i = 0; i < values.length; i++) {
+    const x = values[i];
+    const t = f + x;
+    c += Math.abs(f) >= Math.abs(x) ? (f - t) + x : (x - t) + f;
+    f = t;
+  }
+  return c !== 0.0 && Number.isFinite(c) ? f + c : f;
+}
+
+/**
+ * The `confidence` Jev would report for this answer's `probabilities`, or null (#302).
+ *
+ * Port of Python `laya.confidence.jev_confidence` (and .NET `ConfidenceGate.Jev`):
+ *
+ * - `choice`: `(max(p) - 1/n) / (1 - 1/n)`
+ * - `score`: `max(0, 1 - sum(p_i * |i - mode|) / D)`, `D` the same sum for a uniform distribution
+ *
+ * Both are 1.0 for a single option, and a zero total is read as uniform. A `noul` answer has no
+ * Jev confidence, and a malformed answer -- non-dict or empty probabilities, a probability that
+ * does not read as a number as Python `float()` would, a boolean, a non-finite or negative value,
+ * or a non-integer score key -- returns null rather than a guess.
+ */
+export function jevConfidence(answer: object | null | undefined): number | null {
+  if (!isPlainDict(answer)) return null;
+  const kind = answer.type;
+  const probabilities = answer.probabilities;
+  if ((kind !== "choice" && kind !== "score") || !isPlainDict(probabilities)) return null;
+  const entries = Object.entries(probabilities);
+  if (entries.length === 0) return null;
+
+  let rawValues: unknown[];
+  if (kind === "score") {
+    const keyed: Array<{ order: number; value: unknown }> = [];
+    for (const [key, value] of entries) {
+      const parsed = intFromText(key);
+      if (parsed === null) return null;
+      keyed.push({ order: parsed, value });
+    }
+    keyed.sort((a, b) => (a.order < b.order ? -1 : a.order > b.order ? 1 : 0));
+    rawValues = keyed.map((entry) => entry.value);
+  } else {
+    rawValues = entries.map(([, value]) => value);
+  }
+
+  let p = new Array<number>(rawValues.length);
+  for (let i = 0; i < rawValues.length; i++) {
+    const raw = rawValues[i];
+    if (typeof raw === "boolean") return null;
+    let num: number | null;
+    if (typeof raw === "number") num = raw;
+    else if (typeof raw === "bigint") num = Number(raw);
+    else if (typeof raw === "string") num = floatFromText(raw);
+    else return null;
+    if (num === null || !Number.isFinite(num) || num < 0.0) return null;
+    p[i] = num;
+  }
+
+  const n = p.length;
+  if (n === 1) return 1.0;
+
+  let total = pythonSum(p);
+  if (!Number.isFinite(total)) {
+    // Individually finite weights can still overflow when added. A common scale cancels
+    // in the normalization, and scaling by the maximum keeps every addend at most 1.
+    const scale = maxOf(p, 0);
+    p = p.map((v) => v / scale);
+    total = pythonSum(p);
+  }
+  p = total !== 0.0 ? p.map((v) => v / total) : Array<number>(n).fill(1.0 / n);
+
+  if (kind === "choice") {
+    return (maxOf(p, 0) - 1.0 / n) / (1.0 - 1.0 / n);
+  }
+
+  let mode = 0;
+  for (let i = 1; i < n; i++) {
+    if (p[i] > p[mode]) mode = i;
+  }
+  const spreadTerms = new Array<number>(n);
+  const center = (n - 1) / 2;
+  const uniformTerms = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    spreadTerms[i] = p[i] * Math.abs(i - mode);
+    uniformTerms[i] = Math.abs(i - center);
+  }
+  const spread = pythonSum(spreadTerms);
+  const uniformSpread = pythonSum(uniformTerms) / n;
+  return Math.max(0.0, 1.0 - spread / uniformSpread);
+}
+
+/**
  * The value as CPython's `repr` renders it, for a refusal that has to name what was passed.
  *
  * Exported because `hooks.ts` needs it for the `hooks_timeout` refusals, whose messages are
@@ -258,7 +532,7 @@ export function pyRepr(v: unknown): string {
     if (Number.isNaN(v)) return "nan";
     if (v === Infinity) return "inf";
     if (v === -Infinity) return "-inf";
-    return String(v);
+    return Number.isInteger(v) ? String(v) : pyNumber(v);
   }
   if (typeof v === "string") return pyStrRepr(v);
   if (Array.isArray(v)) return `[${v.map(pyRepr).join(", ")}]`;
@@ -270,6 +544,37 @@ export function pyRepr(v: unknown): string {
   }
   return String(v);
 }
+
+/** The option layouts a checkpoint config may name (`laya/common.py::OPTION_LAYOUTS`). */
+export const OPTION_LAYOUTS = ["sequential", "parallel"] as const;
+
+/**
+ * Refuse a checkpoint config whose `option_layout` this runtime cannot run, as Python's ONNX
+ * agent does at load (`laya/onnx_agent.py`, through `common.py::uses_parallel_layout`).
+ *
+ * A misspelled value (or a non-string) is a broken config; `"parallel"` is a layout the exported
+ * graph lacks, since it takes the five sequential-layout inputs only and would run the checkpoint
+ * without the masks it was trained with. An absent key means the sequential layout.
+ */
+export function refuseUnsupportedOptionLayout(cfg: unknown): void {
+  if (cfg === null || typeof cfg !== "object" || !Object.prototype.hasOwnProperty.call(cfg, "option_layout")) return;
+  const layout = (cfg as Record<string, unknown>).option_layout;
+  if (!(OPTION_LAYOUTS as readonly unknown[]).includes(layout)) {
+    throw new Error(`option_layout must be one of ${OPTION_LAYOUTS.join(", ")}, got ${pyRepr(layout)}`);
+  }
+  if (layout === "parallel") {
+    throw new Error(
+      `option_layout=${pyRepr(layout)} is not supported by the ONNX runtime; load this checkpoint with laya.Agent`,
+    );
+  }
+}
+
+/**
+ * CPython's `str.isprintable()` is False for general categories Cc, Cf, Cs, Co, Cn, Zl, Zp, and
+ * Zs (except ASCII space U+0020); `repr(str)` escapes every such code point as `\xhh`, `\uhhhh`,
+ * or `\Uhhhhhhhh`.
+ */
+const PY_NONPRINTABLE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Zs}]/u;
 
 /**
  * CPython's `repr` of a str: `'quoted'`, unless the text holds a `'` and no `"`, where it flips to
@@ -286,8 +591,12 @@ function pyStrRepr(s: string): string {
     else if (ch === "\n") out += "\\n";
     else if (ch === "\r") out += "\\r";
     else if (ch === "\t") out += "\\t";
-    else if (ch < " " || ch === "\x7f") out += `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`;
-    else out += ch;
+    else if (ch !== " " && PY_NONPRINTABLE.test(ch)) {
+      const cp = ch.codePointAt(0)!;
+      if (cp < 0x100) out += `\\x${cp.toString(16).padStart(2, "0")}`;
+      else if (cp < 0x10000) out += `\\u${cp.toString(16).padStart(4, "0")}`;
+      else out += `\\U${cp.toString(16).padStart(8, "0")}`;
+    } else out += ch;
   }
   return `${quote}${out}${quote}`;
 }
@@ -358,16 +667,15 @@ const DECIMAL_DIGIT = /\p{Nd}/u;
 /**
  * The digit value of a Unicode decimal digit.
  *
- * `\p{Nd}` runs are contiguous sequences of ten, so a run's first code point is its zero: ASCII
- * takes the direct path and any other script walks back at most nine places. That is the same
- * fact CPython reads out of its `Py_UNICODE_TODECIMAL` table, which is why `int('٢')` is 2.
+ * Unicode decimal digits come in ordered sets of ten. Several sets can touch, as the five
+ * mathematical styles do, so count from the start of the whole run and take the last digit.
  */
 function decimalValue(ch: string): number {
   const code = ch.codePointAt(0)!;
   if (code >= 0x30 && code <= 0x39) return code - 0x30;
-  let zero = code;
-  while (zero > 0 && code - zero < 9 && DECIMAL_DIGIT.test(String.fromCodePoint(zero - 1))) zero--;
-  return code - zero;
+  let start = code;
+  while (start > 0 && DECIMAL_DIGIT.test(String.fromCodePoint(start - 1))) start--;
+  return (code - start) % 10;
 }
 
 /**
@@ -395,6 +703,42 @@ function intFromText(text: string): number | null {
     value = value * 10 + decimalValue(ch);
   }
   return negative ? -value : value;
+}
+
+/**
+ * What Python's `str.isspace()` matches (takes U+0085 and leaves out the BOM, unlike JS `\s`).
+ */
+const PY_SPACE = "[\\t\\n\\v\\f\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+const PY_TRIM = new RegExp(`^${PY_SPACE}+|${PY_SPACE}+$`, "gu");
+
+/** Python's `str.strip()` with no argument: trims what `str.isspace()` matches, never a BOM. */
+export function pyStrip(text: string): string {
+  return text.replace(PY_TRIM, "");
+}
+const PY_DIGITS = "(?:\\p{Nd}+(?:_\\p{Nd}+)*)";
+const PY_FLOAT_STRING = new RegExp(
+  `^[+-]?(?:${PY_DIGITS}(?:\\.${PY_DIGITS}?)?|\\.${PY_DIGITS})(?:[eE][+-]?${PY_DIGITS})?$`,
+  "u",
+);
+
+/**
+ * Python's `float()` read of a string, or null for a string `float()` rejects.
+ *
+ * `Number()` diverges in both directions: it reads `"0b11"` / `"0x10"` / `"0o10"` and BOM-padded
+ * strings where `float()` raises, and gives NaN for `"inf"`, `"1_5"`, `"٢"` and U+0085 padding
+ * where `float()` parses a number.
+ */
+export function floatFromText(text: string): number | null {
+  const body = text.replace(PY_TRIM, "");
+  if (/^[+-]?nan$/i.test(body)) return NaN;
+  if (/^[+-]?(?:inf|infinity)$/i.test(body)) return body.startsWith("-") ? -Infinity : Infinity;
+  if (!PY_FLOAT_STRING.test(body)) return null;
+  let ascii = "";
+  for (const ch of body) {
+    if (ch === "_") continue;
+    ascii += DECIMAL_DIGIT.test(ch) ? String(decimalValue(ch)) : ch;
+  }
+  return Number(ascii);
 }
 
 /** Every refusal `checkMaxLoaded` makes names the value the way CPython's `repr` would. */
@@ -445,7 +789,7 @@ export function optionBucket(answer: Record<string, unknown>): string | null {
   if (qt !== "choice" && qt !== "score" && qt !== "noul") return null;
   const probs = answer.probabilities;
   let k: number;
-  if (probs && typeof probs === "object" && !Array.isArray(probs)) {
+  if (probs && typeof probs === "object" && !Array.isArray(probs) && Object.keys(probs).length > 0) {
     k = Object.keys(probs).length;
   } else if (qt === "noul") {
     k = 2;
@@ -486,6 +830,10 @@ export function resolveMinConfidence(
  * null means no usable number, never an unusable one, which is what lets the caller tell
  * "nothing to gate on" from "a gate ran".
  */
+/** Python's `isinstance(x, dict)` for a JSON-shaped value: an object that is not an array. */
+const isPlainDict = (x: unknown): x is Record<string, unknown> =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+
 function gateConfidence(answer: Record<string, unknown>): number | null {
   const primary = answer.answer_confidence;
   if (typeof primary === "number" && Number.isFinite(primary)) return primary;
@@ -511,16 +859,16 @@ function gateConfidence(answer: Record<string, unknown>): number | null {
  * left on a reused payload (#910).
  */
 export function flagLowConfidence(
-  results: Array<Record<string, unknown>> | Record<string, unknown>,
+  results: object | readonly object[],
   minConfidence: MinConfidence,
 ): void {
   const isMap = typeof minConfidence === "object" && minConfidence !== null;
   const list = Array.isArray(results) ? results : [results];
   for (const res of list) {
     const answers = res && typeof res === "object" ? (res as Record<string, unknown>).answers : null;
-    if (!answers || typeof answers !== "object") continue;
-    for (const a of Object.values(answers as Record<string, unknown>)) {
-      if (!a || typeof a !== "object") continue;
+    if (!isPlainDict(answers)) continue;
+    for (const a of Object.values(answers)) {
+      if (!isPlainDict(a)) continue;
       const ansObj = a as Record<string, unknown>;
       const conf = gateConfidence(ansObj);
       if (conf === null) {
@@ -533,6 +881,45 @@ export function flagLowConfidence(
       } else {
         delete ansObj.low_confidence;
       }
+    }
+  }
+}
+
+/**
+ * The states `applyConfidenceGate` reports, and the only ones (Python `laya.confidence.GATE_STATES`).
+ * There is no "no gate configured" member: an ungated call writes nothing, so the presence of
+ * `abstention` is what tells a caller a gate ran.
+ */
+export const GATE_STATES = ["passed", "abstained", "unevaluated"] as const;
+export type GateState = (typeof GATE_STATES)[number];
+
+/**
+ * Report the confidence gate's state on every answer a gate was applied to (Python
+ * `laya.confidence.apply_confidence_gate`).
+ *
+ * With `minConfidence` set, every answer gets `abstention` -- `"abstained"` when it is flagged,
+ * `"unevaluated"` when it carries no usable confidence, `"passed"` otherwise -- and
+ * `abstention_threshold`, the threshold its own bucket was gated at. With it null or undefined
+ * this writes nothing, so an ungated call returns exactly the payload it did before. The flag
+ * itself stays `flagLowConfidence`'s, so the boolean and the state cannot drift apart.
+ */
+export function applyConfidenceGate(
+  results: object | readonly object[],
+  minConfidence?: MinConfidence | null,
+): void {
+  if (minConfidence === null || minConfidence === undefined) return;
+  flagLowConfidence(results, minConfidence);
+  const isMap = typeof minConfidence === "object";
+  const list = Array.isArray(results) ? results : [results];
+  for (const res of list) {
+    const answers = res && typeof res === "object" ? (res as Record<string, unknown>).answers : null;
+    if (!isPlainDict(answers)) continue;
+    for (const a of Object.values(answers)) {
+      if (!isPlainDict(a)) continue;
+      const ansObj = a as Record<string, unknown>;
+      ansObj.abstention = ansObj.low_confidence ? "abstained"
+        : gateConfidence(ansObj) === null ? "unevaluated" : "passed";
+      ansObj.abstention_threshold = isMap ? resolveMinConfidence(ansObj, minConfidence) : minConfidence;
     }
   }
 }
@@ -561,15 +948,34 @@ export const TEMP_MIN = 0.5, TEMP_MAX = 5.0;
  * `Number()` happened to coerce it. Only a number, or a string that holds one, reaches the clamp.
  */
 export function clampTemperature(t: unknown): number {
-  let f: number;
+  let f: number | null;
   if (typeof t === "number" || typeof t === "bigint") f = Number(t);
-  else if (typeof t === "string" && t.trim() !== "") f = Number(t);
+  else if (typeof t === "string") f = floatFromText(t);
   else return 1.0;
-  if (!Number.isFinite(f)) return 1.0;
+  if (f === null || !Number.isFinite(f)) return 1.0;
   return Math.min(TEMP_MAX, Math.max(TEMP_MIN, f));
 }
 export function tempBucket(qtype: number, k: number): string {
   return `${BUCKET_TYPES[qtype]}:${optionCountBucketSize(k)}`;
+}
+
+/** Match Python's warn_unreachable_temperature_buckets without rejecting older artifacts. */
+export function warnUnreachableTemperatureBuckets(table: Record<string, unknown>, where: string): void {
+  if (!isPlainDict(table)) return;
+  const unknown = Object.keys(table).filter((key) => !BUCKET_KEY.test(key));
+  if (!unknown.length) return;
+  // Python sorts strings by code point, not UTF-16 code unit.
+  unknown.sort((a, b) => {
+    for (let i = 0; i < a.length && i < b.length; i++) {
+      const diff = a.codePointAt(i)! - b.codePointAt(i)!;
+      if (diff) return diff;
+    }
+    return a.length - b.length;
+  });
+  console.warn(
+    `laya: ${where} has temperature_by_options key(s) no question can ask for: ${unknown.map(pyRepr).join(", ")}; ` +
+      "these entries never apply. A bucket is '<choice|score|noul>:<2|3-5|6-10|11+>' (see common.temp_bucket).",
+  );
 }
 
 export interface BinningEntry {
@@ -619,6 +1025,106 @@ export function checkBinningMap(m: unknown): BinningMap {
   return out;
 }
 
+/** A calibration file `laya.Agent.save_calibration` writes, read by `readCalibrationPayload`. */
+export interface CalibrationPayload {
+  temperature: unknown[];
+  temperatureByOptions: Record<string, unknown>;
+  binningMap: BinningMap | null;
+}
+
+/**
+ * What Python's `int()` reads from a str: an optional sign, decimal digits of any script with
+ * single underscores between, padded with `PY_SPACE`.
+ */
+const PY_INT_STRING = new RegExp(`^${PY_SPACE}*[+-]?\\p{Nd}+(?:_\\p{Nd}+)*${PY_SPACE}*$`, "u");
+
+/** Python's `isinstance(x, dict)` for a value `JSON.parse` returns. */
+const isJsonObject = (x: unknown): x is Record<string, unknown> =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+
+/** Python's `type(x).__name__` for a value `JSON.parse` returns. */
+function pyTypeName(v: unknown): string {
+  if (v === null || v === undefined) return "NoneType";
+  if (typeof v === "boolean") return "bool";
+  if (typeof v === "number") return Number.isInteger(v) ? "int" : "float";
+  if (typeof v === "string") return "str";
+  return Array.isArray(v) ? "list" : "dict";
+}
+
+/**
+ * Validate a parsed calibration file the way `laya.calibrate.apply_calibration_payload` does,
+ * refusing a bad shape with the same message. The values are returned raw: temperatures are
+ * clamped by whoever installs them, while a binning value is refused here, since nothing could
+ * stand in for it. A payload with no `binning_map` reads as null, which clears an installed map.
+ */
+export function readCalibrationPayload(payload: unknown): CalibrationPayload {
+  if (!isJsonObject(payload)) {
+    throw new Error(`calibration JSON must be an object, got ${pyTypeName(payload)}`);
+  }
+  const version = payload.version;
+  const versionError = () => new Error(`calibration JSON version must be an integer, got ${pyRepr(version)}`);
+  if (version !== undefined && version !== null) {
+    if (typeof version === "number") {
+      if (!Number.isInteger(version)) throw versionError();
+    } else if (typeof version !== "string" || !PY_INT_STRING.test(version)) {
+      throw versionError();
+    }
+  }
+  const temps = payload.temperature;
+  if (!Array.isArray(temps) || temps.length !== 3) {
+    throw new Error("calibration JSON must contain temperature: [3 floats]");
+  }
+  const byOptions = payload.temperature_by_options ?? {};
+  if (!isJsonObject(byOptions)) {
+    throw new Error(
+      `calibration JSON temperature_by_options must be an object of bucket -> float, got ${pyTypeName(byOptions)}`,
+    );
+  }
+  const binning = payload.binning_map ?? null;
+  if (binning !== null) {
+    if (!isJsonObject(binning)) {
+      throw new Error(
+        `calibration JSON binning_map must be an object of bucket -> {bins, values}, got ${pyTypeName(binning)}`,
+      );
+    }
+    for (const [name, entry] of Object.entries(binning)) {
+      const at = `calibration JSON binning_map[${pyRepr(name)}]`;
+      if (!isJsonObject(entry)) {
+        throw new Error(`${at} must be an object with "bins" and "values", got ${pyTypeName(entry)}`);
+      }
+      const nBins = entry.bins;
+      const values = entry.values;
+      if (typeof nBins !== "number" || !Number.isInteger(nBins) || nBins < 1) {
+        throw new Error(`${at} must have an integer "bins" >= 1, got ${pyRepr(nBins)}`);
+      }
+      if (!Array.isArray(values) || values.length !== nBins) {
+        throw new Error(`${at} must have "values" of length "bins" (${nBins})`);
+      }
+      if (values.some((v) => typeof v !== "number")) {
+        throw new Error(`${at} values must be numbers, got ${pyRepr(values)}`);
+      }
+      for (const v of values as number[]) {
+        if (!Number.isFinite(v)) throw new Error(`${at} values must be finite, got ${pyRepr(values)}`);
+        if (v < 0 || v > 1) throw new Error(`${at} values must be in [0, 1], got ${pyRepr(values)}`);
+      }
+    }
+  }
+  return { temperature: [...temps], temperatureByOptions: { ...byOptions }, binningMap: binning as BinningMap | null };
+}
+
+/**
+ * Whether `raw` is not the number `clampTemperature` turned into `applied` (Python
+ * `common.temperature_rejected`): a bool, or anything that does not read as a number, always is.
+ */
+export function temperatureRejected(raw: unknown, applied: number): boolean {
+  if (typeof raw === "number" || typeof raw === "bigint") return Number(raw) !== applied;
+  if (typeof raw === "string") {
+    const f = floatFromText(raw);
+    return f === null || f !== applied;
+  }
+  return true;
+}
+
 /**
  * Recalibrate one `answer_confidence` for its option-count `bucket` (tempBucket).
  *
@@ -630,13 +1136,15 @@ export function applyBinningMap(
   bucket: string,
   binningMap?: BinningMap | null,
 ): number {
-  if (!Number.isFinite(confidence)) return confidence;
   const entry = binningMap?.[bucket];
   if (!entry) {
     return confidence;
   }
   const bins = entry.bins;
-  const b = Math.min(bins - 1, Math.max(0, Math.floor(confidence * bins)));
+  const scaled = confidence * bins;
+  if (Number.isNaN(scaled)) throw new Error("cannot convert float NaN to integer");
+  if (!Number.isFinite(scaled)) throw new Error("cannot convert float infinity to integer");
+  const b = Math.min(bins - 1, Math.max(0, Math.trunc(scaled)));
   return entry.values[b];
 }
 /** Max of a length list without spread (Math.max(...arr) throws RangeError past ~100k args). */
@@ -701,4 +1209,65 @@ export function collateItems(batch: CollateItem[][], padId: number): CollatedBat
     });
   }
   return out;
+}
+
+/**
+ * Validate the per-call `batchSize` cap, as `laya/common.py::check_batch_size` does. `null` and
+ * `undefined` mean no cap (Python's `None`); `0` and a negative integer are not refused, they mean
+ * the same. A boolean, a string, a fractional number or a non-finite one is refused by name, since
+ * the count is spent as a chunk size. Returns the count (or `null`).
+ */
+export function checkBatchSize(batchSize: unknown): number | null {
+  if (batchSize === null || batchSize === undefined) return null;
+  if (typeof batchSize === "bigint") return Number(batchSize);
+  if (typeof batchSize !== "number" || !Number.isInteger(batchSize)) {
+    throw new Error(`batch_size must be an integer count of states, got ${pyRepr(batchSize)}`);
+  }
+  return batchSize;
+}
+
+/**
+ * `json.loads` as Python reads it: the same documents, plus the bare `NaN`, `Infinity` and
+ * `-Infinity` tokens that `JSON.parse` refuses. Throws on anything else that is not JSON.
+ *
+ * Only a token outside every string is rewritten, and it becomes a one-key marker object whose
+ * key occurs nowhere in the input, so no string value or key can be mistaken for one. A token
+ * where JSON wants a key turns into an object there, which `JSON.parse` refuses, as Python does.
+ */
+export function pyJsonLoads(text: string): unknown {
+  const STRING_OR_TOKEN = /"(?:[^"\\]|\\.)*"|-?Infinity|NaN/g;
+  // The marker key must not occur in any key or string the input decodes to, escaped or not.
+  const decoded: string[] = [];
+  for (const m of text.match(STRING_OR_TOKEN) ?? []) {
+    if (!m.startsWith('"')) continue;
+    try {
+      decoded.push(JSON.parse(m) as string);
+    } catch {
+      // An invalid literal makes the whole document invalid; the final parse refuses it.
+    }
+  }
+  let marker = "__laya_py_json";
+  while (text.includes(marker) || decoded.some((d) => d.includes(marker))) marker += "_";
+  const swapped = text.replace(STRING_OR_TOKEN, (m) => (m.startsWith('"') ? m : `{"${marker}":"${m}"}`));
+  const walk = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(walk);
+    if (v !== null && typeof v === "object") {
+      const keys = Object.keys(v as object);
+      if (keys.length === 1 && keys[0] === marker) {
+        const tok = (v as Record<string, unknown>)[marker];
+        return tok === "NaN" ? NaN : tok === "Infinity" ? Infinity : -Infinity;
+      }
+      // defineProperty, not assignment: `out["__proto__"] = x` would set the prototype and drop
+      // the key, where `JSON.parse` and Python keep it as an ordinary key.
+      const out: Record<string, unknown> = {};
+      for (const k of keys) {
+        Object.defineProperty(out, k, {
+          value: walk((v as Record<string, unknown>)[k]), enumerable: true, writable: true, configurable: true,
+        });
+      }
+      return out;
+    }
+    return v;
+  };
+  return walk(JSON.parse(swapped));
 }

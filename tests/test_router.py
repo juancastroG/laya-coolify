@@ -692,6 +692,42 @@ for text in [
     check("route/pt-br control " + text[:32], _r_lat.route(text).model, "english")
 
 
+# --------------------------------------------------------------------- short unaccented Spanish & Portuguese
+# ASCII-normalising ticket and telephony pipelines strip accents; without first-person modals,
+# possessives and unaccented function words (`puedo`, `hago`, `mis`, `estoy`, `despues`, `faco`,
+# `qual`), short Spanish and Portuguese messages stayed undecided -- and inside a structured state
+# with English boilerplate, `_non_english_segment` skipped them so the whole ticket routed english.
+for lang, text in [
+    ("es", "no puedo entrar a mi cuenta"),
+    ("es", "como hago para pedir un reembolso?"),
+    ("es", "como actualizo mis datos?"),
+    ("es", "estoy esperando desde ayer una respuesta"),
+    ("es", "con alguien por favor con quien sea"),
+    ("es", "vaya pues gracias hasta luego"),
+    ("pt", "como faco para reembolsar?"),
+    ("pt", "qual o prazo de entrega amanha?"),
+    ("pt", "eles ainda nao fizeram o estorno"),
+]:
+    check("latin_lang/short ascii " + lang + " " + text[:32], guess_latin_language(text), lang)
+    check("is_english/short ascii " + lang + " " + text[:32], is_english(text), False)
+    check("route/short ascii " + lang + " " + text[:32],
+          Router(default="english").route(text).model, "multilingual")
+    mixed = {"header": "Customer support ticket received from web form", "body": text}
+    check("route/short ascii mixed " + lang + " " + text[:32],
+          Router().route(mixed).model, "multilingual")
+# Italian elided `qual` must stay Italian, not flip to Portuguese
+check("latin_lang/italian qual stays italian",
+      guess_latin_language("qual è l'ultima notizia da rete quattro"), "it")
+# English controls must stay English
+for text in [
+    "Please send me the MIS report before tomorrow morning",
+    "I ate lunch and did not spend a dime on the trip",
+    "Do me a favor and check the solo plan settings",
+]:
+    check("is_english/short es-pt control " + text[:32], is_english(text), True)
+    check("route/short es-pt control " + text[:32], Router().route(text).model, "english")
+
+
 # --------------------------------------------------------------------- romanized Bangla
 # Bangla is often typed in Latin letters ("Banglish") when no Bengali keyboard is at hand. It has no
 # diacritics and matched no stopword list, so it was reported `is_english=True` and handed to the
@@ -1143,6 +1179,49 @@ check("run_ids/start and end share the call's run_id",
 check("run_ids/on_route is not the prediction's run_id",
       {rid for e, rid in _cold if e == "on_route"} == {rid for e, rid in _cold
                                                       if e.startswith("on_predict")}, False)
+
+
+def _check_cached_usage_failure(*, tokens, start_failure=None):
+    events = []
+    end_usage = []
+
+    class Cache:
+        def on_predict_start(self, ctx):
+            events.append(("start", ctx.run_id, None))
+            ctx.skip([{"answers": [], "usage": {"input_tokens": tokens}}])
+            if start_failure is not None:
+                raise start_failure
+
+        def on_error(self, ctx):
+            events.append(("error", ctx.run_id, ctx.error))
+
+        def on_predict_end(self, ctx):
+            events.append(("end", ctx.run_id, ctx.error))
+            end_usage.append(ctx.usage)
+
+    router = Router(hooks=[Cache()], hooks_raise=True)
+    router.attach("english", _Stub("english"))
+    try:
+        router.predict("cached text", Q_GENERIC, model="english")
+    except (ValueError, RuntimeError) as error:
+        if start_failure is None:
+            check("cached usage failure propagates the parse error", type(error), ValueError)
+        else:
+            check("cached result processing preserves the start hook failure", error, start_failure)
+        check("cached usage failure runs error and end", [name for name, _, _ in events],
+              ["start", "error", "end"])
+        check("cached usage failure shares the start run_id", len({run_id for _, run_id, _ in events}), 1)
+        check("cached usage hooks receive the caller's error", [exc for _, _, exc in events],
+              [None, error, error])
+        check("end hook receives valid cached usage even on failure", end_usage,
+              [{"input_tokens": 7, "output_tokens": 0}] if tokens == 7 else [None])
+    else:
+        check("cached usage failure propagates to the caller", False, True)
+
+
+_check_cached_usage_failure(tokens="unknown")
+_check_cached_usage_failure(tokens=7, start_failure=RuntimeError("start hook failed"))
+_check_cached_usage_failure(tokens="unknown", start_failure=RuntimeError("start hook failed"))
 
 with open(os.path.join(_ROOT, "docs", "hooks", "tracing.md"), encoding="utf-8") as _trace_file:
     _trace_page = _trace_file.read()
@@ -2114,6 +2193,140 @@ _rr.register("fresh", "/z")
 check("register/a new name unloads nothing", _log.evicts, ["papers"])
 
 
+def _test_replace_during_build(source, *, attach=False, unregister=True):
+    """A finished build and a delayed cleanup both belong to the old registration."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    started, release = threading.Event(), threading.Event()
+    waiting, resume = threading.Event(), threading.Event()
+    events = []
+
+    class Agent:
+        def __init__(self, repo, **kwargs):
+            self.repo, self.revision = repo, kwargs.get("revision")
+            if self.revision == "old":
+                started.set()
+                assert release.wait(10)
+
+        def system_one(self, state, questions):
+            return {"answers": {}, "actual": (self.repo, self.revision)}
+
+    class Hook:
+        def on_load(self, ctx):
+            events.append(("load", ctx.agent.repo))
+
+        def on_evict(self, ctx):
+            events.append(("evict", ctx.model))
+
+    r = Router(models={"tone": "acme/v1"}, revisions={"tone": "old"}, hooks=[Hook()], vega=False)
+    with patch("laya.agent.Agent", Agent), ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(r.load, "tone")
+        try:
+            assert started.wait(10)
+            done = r._loading["tone"].done
+            wait = done.wait
+
+            # Let the build finish before the thread waiting for it gets to run again.
+            def delayed_wait():
+                waiting.set()
+                assert wait(10) and resume.wait(10)
+
+            with patch.object(done, "wait", delayed_wait):
+                if unregister:
+                    change = pool.submit(r.unregister, "tone")
+                else:
+                    change = pool.submit(r.register, "tone", source, "new")
+                assert waiting.wait(10)
+                if unregister:
+                    r.register("tone", source, description="new")
+                r.revisions["tone"] = "new"
+                if attach:
+                    hot = r.attach("tone", Agent(source, revision="new"))
+                release.set()
+                first.result(timeout=10)
+                result = r.predict("hello", {}, model="tone")
+                current = r.load("tone")
+        finally:
+            release.set()
+            resume.set()
+        change.result(timeout=10)
+    check("replacement/actual checkpoint matches new route",
+          (result["routing"]["repo"], result["actual"]), (source, (source, "new")))
+    check("replacement/retains the new registration",
+          (r.registered["tone"]["description"], r.loaded_revisions), ("new", {"tone": "new"}))
+    check("replacement/old cleanup leaves the replacement resident",
+          (r.loaded, r._agents.get("tone") is (hot if attach else current)), (["tone"], True))
+    check("replacement/only a newly cached build fires on_load", events, [] if attach else [("load", source)])
+
+
+_test_replace_during_build("acme/v2")
+_test_replace_during_build("acme/v1")  # same source, new revision
+_test_replace_during_build("acme/v2", attach=True)
+_test_replace_during_build("acme/v2", unregister=False)
+
+
+def _test_queued_replacements():
+    """Only callers of v1 inherit its failure. A queued v2 keeps its own source and pins."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    started, release = threading.Event(), threading.Event()
+    builds = []
+
+    class Agent:
+        def __init__(self, repo, **kwargs):
+            builds.append(repo)
+            if repo == "acme/v1":
+                started.set()
+                assert release.wait(10)
+                raise RuntimeError("v1 failed")
+            self.config = (repo, kwargs.get("revision"), kwargs.get("expected_sha256"))
+
+    r = Router(models={"tone": "acme/v1"}, vega=False)
+
+    def submit_waiter(call, *args):
+        # Advance to the next step only once this caller has joined the pending build.
+        entered = threading.Event()
+        done = r._loading["tone"].done
+        wait = done.wait
+
+        def waiting():
+            entered.set()
+            return wait(10)
+
+        with patch.object(done, "wait", waiting):
+            future = pool.submit(call, "tone", *args)
+            assert entered.wait(10)
+        return future
+
+    pin = {"model.safetensors": "a" * 64}
+    with patch("laya.agent.Agent", Agent), ThreadPoolExecutor(max_workers=5) as pool:
+        first = pool.submit(r.load, "tone")
+        try:
+            assert started.wait(10)
+            peer = submit_waiter(r.load)
+            source = ["acme/v2", None]
+            replace = submit_waiter(r.register, source)
+            r.revisions["tone"], r.sha256_digests["tone"] = "second", pin.copy()
+            second = submit_waiter(r.load)
+            source[0] = "changed"
+            r.sha256_digests["tone"].clear()
+            remove = submit_waiter(r.unregister)
+            r.register("tone", "acme/v3")
+        finally:
+            release.set()
+        for f in (first, peer):
+            check("replacement/old callers share the failure", str(f.exception(timeout=10)), "v1 failed")
+        replace.result(timeout=10)
+        remove.result(timeout=10)
+        check("replacement/queued load keeps its pins", second.result(timeout=10).config, ("acme/v2", "second", pin))
+        check("replacement/neither old build is resident", r.loaded, [])
+        check("replacement/new load has its own config", r.load("tone").config, ("acme/v3", None, None))
+        check("replacement/one build per registration", builds, ["acme/v1", "acme/v2", "acme/v3"])
+
+
+_test_queued_replacements()
+
+
 # --------------------------------------------------------------------- near-typo names
 # A custom name one edit from a built-in is still registered. The call warns and names both,
 # so the typo is visible without taking the name away. An exact built-in, an alias, and a
@@ -2347,6 +2560,103 @@ for text in [
 ]:
     check("is_english/vietnamese control " + text[:24], is_english(text), True)
     check("route/vietnamese control " + text[:24], _r_lat.route(text).model, "english")
+
+
+# ----------------------------------- an agent's own TypeError is not a signal about `lang` (#1569)
+# `predict` and `predict_batch` decided whether their agent takes `lang` by passing it and reading
+# the text of any `TypeError` that came back. Matching the text cannot tell the entry point
+# refusing the keyword from an inner helper deeper inside it refusing one, and both failures spell
+# the same words. Measured before the fix, for an attached agent whose `system_one` /
+# `predict_batch` takes `lang` and hands it to a helper that does not:
+#   calls=[('system_one', 'fr'), ('system_one', None)]  -- run twice, the first error replaced
+#   and when the helper is only reached with a language set, the retry answered and the caller's
+#   `lang='fr'` was gone with no error and no warning.
+# Both sites read the signature now, as `_ScanLong.run` already did for `predict_long`.
+def _inner_helper(states, questions):
+    """An inner helper that does not take `lang`; the thing the text match could not distinguish."""
+    return [{"model": "helper", "answers": {}, "usage": {}} for _ in states]
+
+
+class _InnerLangRefuser:
+    """Takes `lang` at the entry point and passes it to a helper that refuses it."""
+
+    def __init__(self, only_with_lang=False):
+        self.calls = []
+        self.only_with_lang = only_with_lang
+
+    def _answer(self, states, questions, lang):
+        if lang is not None or not self.only_with_lang:
+            return _inner_helper(states, questions, lang=lang)
+        return [{"model": "mine", "answers": {}, "usage": {}} for _ in states]
+
+    def system_one(self, state, questions, lang=None):
+        self.calls.append(lang)
+        return self._answer([state], questions, lang)[0]
+
+    def predict_batch(self, states, questions, batch_size=None, lang=None, sort_by_length=False):
+        self.calls.append(lang)
+        return self._answer(states, questions, lang)
+
+    # `predict_batch` only computes a group language for an agent that carries per-language
+    # temperatures, so the fixture has to carry them for `lang` to reach it at all.
+    lang_temperatures = {"fr": {}}
+
+
+for _only in (False, True):
+    for _entry in ("predict", "predict_batch"):
+        _agent = _InnerLangRefuser(only_with_lang=_only)
+        _r_te = Router()
+        _r_te.attach("mine", _agent)
+        _label = "%s/%s" % (_entry, "helper reached only with lang" if _only else "helper always reached")
+        try:
+            if _entry == "predict":
+                _r_te.predict("bonjour le monde", Q_GENERIC, model="mine", lang="fr")
+            else:
+                _r_te.predict_batch([{"state": "bonjour le monde", "questions": Q_GENERIC,
+                                      "model": "mine", "lang": "fr"}])
+            FAIL.append("agent TypeError/%s: should have raised the helper's TypeError" % _label)
+        except TypeError as _e:
+            check("agent TypeError/%s names the helper, not the entry point" % _label,
+                  "_inner_helper() got an unexpected keyword argument 'lang'" in str(_e), True)
+        check("agent TypeError/%s calls the agent once, with the language" % _label,
+              _agent.calls, ["fr"])
+
+# An agent that really does not take `lang` is still called without it, on both entry points.
+class _NoLangAgent:
+    def __init__(self):
+        self.calls = []
+
+    def system_one(self, state, questions):
+        self.calls.append("system_one")
+        return {"model": "mine", "answers": {}, "usage": {}}
+
+    def predict_batch(self, states, questions, batch_size=None):
+        self.calls.append("predict_batch")
+        return [{"model": "mine", "answers": {}, "usage": {}} for _ in states]
+
+    lang_temperatures = {"fr": {}}
+
+
+_nl = _NoLangAgent()
+_r_nl = Router()
+_r_nl.attach("mine", _nl)
+check("agent TypeError/an agent without lang still answers predict",
+      _r_nl.predict("bonjour le monde", Q_GENERIC, model="mine", lang="fr")["routing"]["model"], "mine")
+check("agent TypeError/an agent without lang still answers predict_batch",
+      [r["routing"]["model"] for r in _r_nl.predict_batch(
+          [{"state": "bonjour le monde", "questions": Q_GENERIC, "model": "mine", "lang": "fr"}])],
+      ["mine"])
+check("agent TypeError/each entry point called once", _nl.calls, ["system_one", "predict_batch"])
+
+# `sort_by_length` is withheld from an agent that predates it (#294) without a failed call first,
+# and the sort report still says that group did not reorder.
+_sbl_report = {}
+_r_nl.predict_batch([{"state": "a", "questions": Q_GENERIC, "model": "mine"},
+                     {"state": "bb", "questions": Q_GENERIC, "model": "mine"},
+                     {"state": "ccc", "questions": Q_GENERIC, "model": "mine"}],
+                    batch_size=2, sort_by_length=True, diagnostics=_sbl_report)
+check("agent TypeError/sort_by_length withheld from an agent that predates it", _sbl_report,
+      {"sort_by_length": {"groups": 1, "reordered": 0, "smallest": 3, "largest": 3}})
 
 
 # --------------------------------------------------------------------- report

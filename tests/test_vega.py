@@ -17,13 +17,14 @@ Run: python -m pytest tests/test_vega.py -q
 import os
 import sys
 import tempfile
+import threading
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import laya  # noqa: E402
-from laya import vega as lv  # noqa: E402
+from laya import OptionStabilityHook, vega as lv  # noqa: E402
 
 VEGA = lv.is_available()
 MODEL_TESTS = VEGA and os.environ.get("LAYA_VEGA_TESTS") == "1"
@@ -166,6 +167,61 @@ def test_fold_choice_and_score_carry_laya_fields():
     assert s["expected_score"] == 1.0
 
 
+def test_fold_returns_a_choice_label_as_the_caller_wrote_it():
+    # `_to_vega_questions` hands vega a string-keyed criteria map, and the engine answers in that
+    # vocabulary. laya documents that a label comes back exactly as written
+    # (docs/questions-and-answers.md), so an int label must not return as "1": its probability
+    # key would name a label the question never offered, and predict_tournament feeds the winner
+    # back into the criteria map, where the string form raised KeyError on the next round.
+    ints = {"type": "choice", "instructions": "x", "criteria": {1: "one", 2: "two"}}
+    a = lv._fold(_engine_answer(probs={"1": 0.7, "2": 0.3}, choice="1",
+                                prediction_set=["1", "2"]), ints)
+    assert a["choice"] == 1
+    assert a["probabilities"] == {1: 0.7, 2: 0.3}
+    assert a["prediction_set"] == [1, 2]
+    # the fallback for an answer that named no choice picks the caller's label too
+    assert lv._fold(_engine_answer(probs={"1": 0.2, "2": 0.8}), ints)["choice"] == 2
+
+    # a label the question does not offer is left as the engine spelled it
+    assert lv._fold(_engine_answer(probs={"other": 1.0}, choice="other"), ints)["choice"] == "other"
+
+    # a string label that spells a number stays the caller's string, not the number
+    spelled = {"type": "choice", "instructions": "x", "criteria": {"1": None, "2": None}}
+    assert lv._fold(_engine_answer(probs={"1": 0.8, "2": 0.2}, choice="1"), spelled)["choice"] == "1"
+
+    # booleans and floats, the other scalar labels laya allows
+    flags = {"type": "choice", "instructions": "x", "criteria": {True: None, False: None}}
+    assert lv._fold(_engine_answer(probs={"True": 0.8, "False": 0.2}, choice="True"),
+                    flags)["choice"] is True
+    levels = {"type": "choice", "instructions": "x", "criteria": {1.5: None, 2.5: None}}
+    assert lv._fold(_engine_answer(probs={"1.5": 0.4, "2.5": 0.6}, choice="2.5"),
+                    levels)["choice"] == 2.5
+
+
+def test_tournament_elimination_keeps_a_non_string_label():
+    # The elimination round feeds the engine's winner back into the criteria map. Before the fold
+    # translated the engine's string-keyed vocabulary back to the caller's labels, an int label
+    # came back as "1" and the next round raised KeyError: '1'.
+    from laya.shortlist import predict_tournament
+
+    class Engine:
+        def predict(self, state, questions, **kw):
+            answers = {}
+            for qid, q in questions.items():
+                labels = list(q["criteria"])
+                answers[qid] = lv._fold(
+                    _engine_answer(probs={str(k): 1.0 / len(labels) for k in labels},
+                                   choice=str(labels[0])),
+                    q)
+            return {"answers": answers}
+
+    q = {"pick": {"type": "choice", "instructions": "Pick one",
+                  "criteria": {i: "option %d" % i for i in range(1, 6)}}}
+    out = predict_tournament(Engine(), "state", q, group_size=2)
+    assert out["tournament"]["pick"]["labels"] == [1, 2]
+    assert out["tournament"]["pick"]["rounds"] == 2
+
+
 def test_fold_confidence_is_entropy_and_answer_confidence_is_max_p():
     a = lv._fold(_engine_answer(probs={"a": 0.5, "b": 0.5}, choice="a"),
                  {"type": "choice", "instructions": "x", "criteria": {"a": None, "b": None}})
@@ -273,6 +329,44 @@ def test_min_confidence_is_applied_on_top_only_when_given():
     assert r["route"] == "review" and "min_confidence" in r["route_reason"]
 
 
+@pytest.mark.parametrize("bad", [True, False, float("nan"), float("inf"), -0.1, 1.1, "0.9",
+                                 10 ** 400, {"noul:2": True}, {"bogus": 0.9}])
+def test_predict_refuses_an_invalid_min_confidence_before_inference(monkeypatch, bad):
+    answer = {"answers": {}, "usage": {"input_tokens": 0, "output_tokens": 0}}
+    calls = []
+    a = _hook_agent(monkeypatch, answer, calls)
+    with pytest.raises(ValueError, match="min_confidence"):
+        a.predict("s", {"flag": {"type": "noul", "instructions": "?"}}, min_confidence=bad)
+    assert calls == []
+
+
+def test_predict_honours_a_per_bucket_min_confidence_map():
+    a = _bare_agent()
+    a.model_id, a.hooks, a.hooks_raise, a.hooks_timeout, a._hooks_lock = "vega-test", [], True, None, None
+    a.fitted, a.calibration, a._novelty = False, None, None
+    a._lock = threading.RLock()
+    a.vega = type("V", (), {
+        "mode": "auto",
+        "heads": {},
+        "decide": lambda self, state, vq, **kw: {
+            "mode": "auto",
+            "n_tokens": 4,
+            "answers": {
+                qid: {"probs": {"false": 0.2, "true": 0.8}, "confidence": 0.8,
+                      "prediction_set": ["true"], "abstain": False, "unbound": False,
+                      "choice": "true", "boolean": 0.8}
+                for qid in vq
+            },
+        },
+    })()
+    q = {"flag": {"type": "noul", "instructions": "Is it urgent?"}}
+    assert a.predict("s", q, min_confidence={"noul:2": 0.7})["answers"]["flag"]["route"] == "auto"
+    gated = a.predict("s", q, min_confidence={"noul:2": 0.9, "default": 0.1})["answers"]["flag"]
+    assert gated["route"] == "review" and "min_confidence 0.900 not met" in gated["route_reason"]
+    assert a.predict("s", q, min_confidence=0.7)["answers"]["flag"]["route"] == "auto"
+    assert a.predict("s", q, min_confidence=0.9)["answers"]["flag"]["route"] == "review"
+
+
 # ----------------------------------------------------------------------------- switching
 class _StubAgent:
     def __init__(self, name):
@@ -327,6 +421,54 @@ def test_vega_agent_is_exported_and_is_an_agent_subclass():
     assert "VegaAgent" in laya.__all__
 
 
+def _vegaml_that_must_not_load(monkeypatch):
+    # A refusal has to come before vegaml is even imported (it must not need vegaml installed, let alone a
+    # reader loaded), so the import fails here; getting past the refusal surfaces as the install hint.
+    monkeypatch.setitem(sys.modules, "vegaml", None)
+
+
+@pytest.mark.parametrize("option", [{"expected_sha256": {"model.safetensors": "0" * 64}}, {"fast": True}])
+def test_vega_refuses_a_classic_only_option_instead_of_dropping_it(monkeypatch, option):
+    # expected_sha256 dropped in silence would leave the caller believing a download was verified.
+    _vegaml_that_must_not_load(monkeypatch)
+    (name,) = option
+    with pytest.raises(ValueError, match=name):
+        laya.Agent(vegaml=True, **option)
+    with pytest.raises(ValueError, match=name):
+        laya.load(vegaml=True, **option)
+
+
+@pytest.mark.parametrize("name", laya.agent._CLASSIC_ONLY)
+def test_vega_refuses_each_classic_only_option_on_both_paths(monkeypatch, name):
+    # Driven by _CLASSIC_ONLY, so a name added there is held to the refusal without touching this test.
+    _vegaml_that_must_not_load(monkeypatch)
+    for build in (laya.Agent, laya.load):
+        with pytest.raises(ValueError, match=r"\(got %s\)" % name):
+            build(vegaml=True, **{name: object()})
+
+
+def test_vega_names_every_classic_only_option_it_refuses(monkeypatch):
+    _vegaml_that_must_not_load(monkeypatch)
+    for build in (laya.Agent, laya.load):
+        with pytest.raises(ValueError) as err:
+            build(vegaml=True, fast=True, expected_sha256={"model.safetensors": "0" * 64})
+        assert "fast" in str(err.value) and "expected_sha256" in str(err.value)
+
+
+def test_vega_takes_a_classic_option_left_at_its_default(monkeypatch):
+    _vegaml_that_must_not_load(monkeypatch)
+    defaults = {"fast": False, "expected_sha256": None, "compile_warmup": True, "compile_mode": "default"}
+    for build in (laya.Agent, laya.load):
+        with pytest.raises(ImportError, match=r"pip install -U laya"):
+            build(vegaml=True, **defaults)
+
+
+def test_without_the_argument_a_classic_only_option_still_picks_the_classic_encoder():
+    from laya.agent import wants_vega
+
+    assert not wants_vega((), {"expected_sha256": {"model.safetensors": "0" * 64}})
+
+
 # ----------------------------------------------------------------- the hook lifecycle
 def _hook_agent(monkeypatch, answer, calls):
     a = object.__new__(lv.VegaAgent)
@@ -367,6 +509,28 @@ def test_predict_runs_the_hook_lifecycle(monkeypatch):
     assert calls == [("s", q)]
 
 
+def test_option_stability_hook_reads_vegas_single_answer(monkeypatch):
+    a = _hook_agent(monkeypatch, None, [])
+
+    def fake_decide(self, state, questions, **kw):
+        answers = {}
+        for qid, q in questions.items():
+            labels = list(q["criteria"])
+            # the same option wins in every order
+            probs = {lab: 0.9 if lab == "billing" else 0.1 for lab in labels}
+            answers[qid] = {"type": "choice", "choice": "billing", "probabilities": probs}
+        return {"answers": answers, "usage": {"input_tokens": 3, "output_tokens": 0}}
+
+    monkeypatch.setattr(lv.VegaAgent, "_decide", fake_decide)
+    q = {"dept": {"type": "choice", "instructions": "x", "criteria": ["billing", "technical"]}}
+    out = a.predict("s", q, hooks=OptionStabilityHook(
+        accept=0.85, escalate=0.60, n_shuffles=0, relabel=False))
+    assert list(out["answers"]) == ["dept"], "the probe answers must not reach the caller"
+    reliability = out["answers"]["dept"]["reliability"]
+    assert reliability["n_variants"] == 2
+    assert reliability["distinct_choices"] == ["billing"]
+
+
 def test_a_start_hook_can_short_circuit_and_rewrite_questions(monkeypatch):
     answer = {"answers": {}, "usage": {"input_tokens": 3, "output_tokens": 0}, "modality": "text"}
     calls = []
@@ -388,6 +552,85 @@ def test_a_start_hook_can_short_circuit_and_rewrite_questions(monkeypatch):
 
     a.predict("s", given, hooks=Rewriter())
     assert calls and calls[0][1] is other, "the rewritten questions are what decide on"
+
+
+
+@pytest.mark.parametrize("method", ["predict", "system_one", "predict_long"])
+@pytest.mark.parametrize("cache_shape", ["dict", "list", "tuple"])
+def test_cached_single_result_hook_contract(monkeypatch, method, cache_shape):
+    cached = {"answers": {}, "cached": True}
+    payload = {"dict": cached, "list": [cached], "tuple": (cached,)}[cache_shape]
+    calls, events = [], []
+    a = _hook_agent(monkeypatch, {}, calls)
+    a.max_len = 2048
+
+    def start(ctx):
+        events.append("start")
+        ctx.skip(payload)
+
+    def end(ctx):
+        events.append("end")
+        assert ctx.results is payload
+
+    result = getattr(a, method)("s", {}, on_predict_start=start, on_predict_end=end)
+    assert result["cached"] is True
+    assert calls == []
+    assert events == ["start", "end"]
+    if method == "predict_long":
+        assert result["usage"] == {"windows": 0, "context_tokens": 2048, "truncated": False}
+        assert result["long"]["why"] == "answered by a start hook"
+        assert "usage" not in cached
+    else:
+        assert result is cached
+
+
+def test_predict_long_preserves_end_hook_replacement_and_copies_usage(monkeypatch):
+    original = {"answers": {}, "cached": True}
+    replacement = {"answers": {}, "usage": {"input_tokens": 15, "truncated": True}}
+    calls = []
+    a = _hook_agent(monkeypatch, {}, calls)
+    a.max_len = 2048
+
+    def replace(ctx):
+        ctx.results = [replacement]
+
+    out = a.predict_long("s", {}, on_predict_start=lambda ctx: ctx.skip([original]),
+                         on_predict_end=replace)
+    assert out["usage"] == {"input_tokens": 15, "truncated": True, "windows": 0,
+                            "context_tokens": 2048}
+    assert replacement["usage"] == {"input_tokens": 15, "truncated": True}
+    assert "long" not in replacement
+    assert calls == []
+
+
+def test_predict_long_counts_an_uncached_read(monkeypatch):
+    answer = {"answers": {}, "usage": {"input_tokens": 5, "output_tokens": 0}}
+    calls = []
+    a = _hook_agent(monkeypatch, answer, calls)
+    a.max_len = 5
+
+    out = a.predict_long("s", {})
+    assert calls == [("s", {})]
+    assert out["usage"] == {"input_tokens": 5, "output_tokens": 0, "windows": 1,
+                            "context_tokens": 5, "truncated": True}
+    assert answer["usage"] == {"input_tokens": 5, "output_tokens": 0}
+
+
+
+def test_predict_long_with_timeout_does_not_dispatch_an_internal_hook(monkeypatch):
+    from laya import hooks
+
+    def no_hook_thread(*args, **kwargs):
+        raise AssertionError("there is no user hook to dispatch")
+
+    monkeypatch.setattr(hooks.threading.Thread, "start", no_hook_thread)
+    answer = {"answers": {}, "usage": {"input_tokens": 5}}
+    calls = []
+    a = _hook_agent(monkeypatch, answer, calls)
+    a.max_len = 10
+
+    assert a.predict_long("s", {}, hooks_timeout=1)["usage"]["windows"] == 1
+    assert calls == [("s", {})]
 
 
 def test_a_failing_hook_follows_the_raise_policy(monkeypatch):
@@ -501,6 +744,167 @@ def test_fit_calibrate_save_reload_roundtrip():
         again = b.predict(rows[0]["state"], {"dept": Q["dept"]})
     assert again["answers"]["dept"]["probabilities"] == out["answers"]["dept"]["probabilities"]
     assert again["answers"]["dept"]["route"] == out["answers"]["dept"]["route"]
+
+
+def _fake_vegaml(monkeypatch, calibration_cls=None):
+    # load_calibration imports vegaml's own types; the reset is testable without the package
+    # by putting stand-ins where the import looks.
+    import types
+
+    class FakeHead:
+        def __init__(self, labels, k=2, l2=1.0):
+            self.labels, self.k, self.l2 = labels, k, l2
+
+    # The 0.4.28 rewrite imports Calibration unconditionally at the top of load_calibration,
+    # so the stand-in is always needed; when calibration_cls is None use a dummy.
+    if calibration_cls is None:
+        calibration_cls = type("FakeCal", (), {})
+
+    ttt = types.ModuleType("vegaml.ttt")
+    ttt.TTTHead = FakeHead
+    cal = types.ModuleType("vegaml.calibrate")
+    cal.Calibration = calibration_cls
+    pkg = types.ModuleType("vegaml")
+    pkg.ttt = ttt
+    pkg.calibrate = cal
+    monkeypatch.setitem(sys.modules, "vegaml", pkg)
+    monkeypatch.setitem(sys.modules, "vegaml.ttt", ttt)
+    monkeypatch.setitem(sys.modules, "vegaml.calibrate", cal)
+
+
+def _heads_dir(tmp_path, qid="dept"):
+    import json
+
+    import numpy as np
+
+    meta = {"heads": {qid: {"labels": ["billing", "hr"], "k": 2, "l2": 1.0, "cv": 0.8,
+                            "engine_accuracy": 0.9}},
+            "model": "vegaml-0.8b", "alpha": 0.1, "risk": "0.1", "target_precision": 0.95}
+    arrays = {"meta": np.array(json.dumps(meta))}
+    for name in lv.HEAD_ARRAYS:
+        arrays["%s::%s" % (qid, name)] = np.zeros(2)
+    np.savez(os.path.join(str(tmp_path), "heads.npz"), **arrays)
+    return str(tmp_path)
+
+
+def test_saving_heads_only_over_a_calibrated_policy_drops_the_old_band(tmp_path, monkeypatch):
+    import json
+    import types
+
+    class Calibration:
+        def save(self, path):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"band": {"questions": {"dept": {"threshold": 0.55}}}}, f)
+
+        @classmethod
+        def from_payload(cls, payload):
+            return cls()
+
+    _fake_vegaml(monkeypatch, Calibration)
+    a = object.__new__(lv.VegaAgent)
+    a._lock = threading.RLock()
+    a.vega = types.SimpleNamespace(heads={})
+    a.model_id, a.alpha, a.risk, a.target_precision = "test", "0.1", "0.1", 0.95
+    path = _heads_dir(tmp_path)
+    a.load_calibration(path)
+    (tmp_path / "questions.json").write_text(json.dumps(Q), encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("keep", encoding="utf-8")
+    a.calibration = Calibration()
+    a.save_calibration(path)
+    assert a.load_calibration(path)["calibrated"] is True
+
+    a.calibration = None
+    assert a.save_calibration(path)["calibrated"] is False
+    loaded = a.load_calibration(path)
+    assert loaded["verified"]["status"] == "integrity"
+    assert loaded["calibrated"] is False
+    assert not (tmp_path / "calibration.json").exists()
+    assert loaded["heads"] == ["dept"] and loaded["questions"] == Q
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_load_calibration_resets_a_calibration_the_directory_does_not_hold(tmp_path, monkeypatch):
+    # `save_calibration` writes calibration.json only when the agent was calibrated, so a
+    # heads-only directory is a valid artefact. Loading one onto an agent that still carried a
+    # previous fit used to keep that fit's calibration and report `calibrated: True`.
+    a = object.__new__(lv.VegaAgent)
+    a._lock = threading.RLock()
+    a.calibration = object()
+    import types
+    a.vega = types.SimpleNamespace(heads={})
+    _fake_vegaml(monkeypatch)
+    out = a.load_calibration(_heads_dir(tmp_path), verify=False)
+    assert out["heads"] == ["dept"]
+    assert out["calibrated"] is False
+    assert a.calibration is None, "a heads-only directory does not vouch for a band"
+    assert set(a.vega.heads) == {"dept"}
+
+
+def test_load_calibration_loads_the_calibration_the_directory_holds(tmp_path, monkeypatch):
+    import json as _json
+
+    class FakeCal:
+        payload = None
+
+        @classmethod
+        def from_payload(cls, payload):
+            cls.payload = payload
+            return cls()
+
+    _fake_vegaml(monkeypatch, FakeCal)
+    a = object.__new__(lv.VegaAgent)
+    a._lock = threading.RLock()
+    a.calibration = None
+    import types
+    a.vega = types.SimpleNamespace(heads={})
+    d = _heads_dir(tmp_path)
+    cal_data = {"band": [0.1, 0.9]}
+    with open(os.path.join(d, "calibration.json"), "w", encoding="utf-8") as f:
+        _json.dump(cal_data, f)
+    out = a.load_calibration(d, verify=False)
+    assert out["heads"] == ["dept"]
+    assert out["calibrated"] is True
+    assert isinstance(a.calibration, FakeCal)
+    assert FakeCal.payload == cal_data
+
+
+@pytest.mark.parametrize("broken", ["heads.npz", "calibration.json", "questions.json"])
+def test_failed_policy_load_leaves_the_serving_policy_intact(tmp_path, monkeypatch, broken):
+    import json
+    import types
+
+    import numpy as np
+
+    from laya import policy
+
+    _fake_vegaml(monkeypatch, types.SimpleNamespace(from_payload=dict))
+    a = object.__new__(lv.VegaAgent)
+    a._lock = threading.RLock()
+    old_head, old_calibration = object(), object()
+    a.vega = types.SimpleNamespace(heads={"dept": (old_head, 0.91)})
+    a.calibration = old_calibration
+    a.policy_questions = Q
+    a._novelty = ("dept", 0.8)
+
+    path = _heads_dir(tmp_path)
+    # A valid manifest checks the bytes, but decoding a later file can still fail.
+    if broken == "heads.npz":
+        with np.load(tmp_path / broken) as z:
+            arrays = dict(z)
+        meta = json.loads(str(arrays["meta"]))
+        meta["heads"]["second"] = meta["heads"]["dept"]  # no arrays for this head
+        arrays["meta"] = np.array(json.dumps(meta))
+        np.savez(tmp_path / broken, **arrays)
+    else:
+        (tmp_path / broken).write_bytes(b"{")
+    files = policy.read(path)
+    (tmp_path / "manifest.json").write_bytes(policy.manifest_for(files))
+    with pytest.raises(KeyError if broken == "heads.npz" else json.JSONDecodeError):
+        a.load_calibration(path)
+    assert a.vega.heads == {"dept": (old_head, 0.91)}
+    assert a.calibration is old_calibration
+    assert a.policy_questions is Q
+    assert a._novelty == ("dept", 0.8)
 
 
 @pytest.mark.skipif(not MEDIA_TESTS, reason="set LAYA_VEGA_MEDIA_TESTS=1 (pulls the vision tower)")
@@ -743,25 +1147,85 @@ def test_fit_refuses_fewer_rows_than_the_minimum():
         a.fit(rows[:20], questions=ROUTING_Q, calibrate=False)
 
 
-def test_an_unreachable_band_hands_the_route_to_the_conformal_rule():
-    class _Band:
-        questions = {"team": {"threshold": 1.000001, "reachable": False, "examples": 10,
-                              "target_precision": 0.95}}
-
-    class _Cal:
-        band = _Band()
-
+def test_fit_takes_a_bare_yes_no_question_carried_by_its_rows():
+    q = {"ok": {"type": "noul", "instructions": "Did it succeed?"}}
+    rows = [{"state": "s%d" % i, "questions": q, "expected": {"ok": bool(i % 2)}} for i in range(20)]
     a = object.__new__(lv.VegaAgent)
-    a.alpha, a.risk, a.calibration = 0.1, "0.1", _Cal()
-    raw = {"route": "review", "route_reason": "confidence 1.000 is below the 1.000 review line", "_qid": "team"}
+    a.folds = 5
+    a._lock = threading.Lock()
+    seen = []
+
+    class Engine:
+        def fit(self, examples, sheet, folds):
+            seen.append((len(examples), folds))
+            return {"ok": {"fitted": True, "used_by_auto": True}}
+
+    a.vega = Engine()
+    assert a.fit(rows, calibrate=False)["n_rows"] == 20
+    assert seen == [(20, 5)]
+    with pytest.raises(ValueError, match="at least 20 labelled rows"):
+        a.fit(rows[:19])
+
+
+@pytest.mark.parametrize("heads_only", [False, True])
+def test_prediction_keeps_its_review_line_during_a_policy_reload(tmp_path, monkeypatch, heads_only):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    pytest.importorskip("vegaml")
+    from vegaml.band import Band
+    from vegaml.calibrate import Calibration
+
+    def policy(threshold, reachable, qhat):
+        band = Band({"dept": {"threshold": threshold, "reachable": reachable,
+                              "target_precision": 0.95, "examples": 10}})
+        return Calibration(0.1, {"dept": {"type": "choice", "labels": ["billing", "hr"],
+                                          "temperature": 1.0, "qhat": qhat}}, {}, band)
+
+    a = _bare_agent()
+    a.model_id, a.hooks, a.hooks_raise, a.hooks_timeout, a._hooks_lock = "test", [], True, None, None
+    a._lock = threading.RLock()
+    a.calibration = policy(0.95, True, 0.5)
+    raw = {"answers": {"dept": {"probs": {"billing": 0.8, "hr": 0.2}}}}
+    a.vega = SimpleNamespace(mode="auto", heads={}, decide=lambda *args, **kw: raw)
+    sheet = {"dept": {"type": "choice", "instructions": "Which team?", "criteria": ["billing", "hr"]}}
+    before = a.predict("invoice", sheet)["answers"]["dept"]
+    assert before["route"] == "review" and before["prediction_set"] == ["billing"]
+
+    path = _heads_dir(tmp_path)
+    if not heads_only:
+        # The new line is unreachable. Its own set is wide, but the old singleton would pass.
+        policy(1.000001, False, 0.99).save(tmp_path / "calibration.json")
+    fold = lv._fold
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
+        def reload_before_routing(answer, question):
+            pool.submit(a.load_calibration, path).result(timeout=10)
+            return fold(answer, question)
+
+        patch.setattr(lv, "_fold", reload_before_routing)
+        during = a.predict("invoice", sheet)
+    assert during["calibrated"] is True
+    assert during["answers"]["dept"] == before
+    after = a.predict("invoice", sheet)
+    assert after["calibrated"] is not heads_only
+    if not heads_only:
+        assert after["answers"]["dept"]["route"] == "review"
+        assert after["answers"]["dept"]["route_reason"].startswith("band could not hold precision")
+        assert after["answers"]["dept"]["prediction_set"] == ["billing", "hr"]
+
+
+def test_an_unreachable_band_hands_the_route_to_the_conformal_rule():
+    a = _bare_agent()
+    line = {"threshold": 1.000001, "reachable": False, "examples": 10, "target_precision": 0.95}
+    raw = {"route": "review", "route_reason": "confidence 1.000 is below the 1.000 review line"}
     single = {"abstain": False, "unbound": False, "prediction_set": ["billing"], "answer_confidence": 0.9}
-    r = a._route(raw, single, None)
+    r = a._route(raw, single, None, band_q=line)
     assert r["route"] == "auto" and r["route_reason"].startswith("band could not hold precision 0.95 on 10")
     wide = dict(single, prediction_set=["billing", "hr", "pr"])
-    assert a._route(raw, wide, None)["route"] == "review"
+    assert a._route(raw, wide, None, band_q=line)["route"] == "review"
     # a band that did hold keeps deciding
-    _Band.questions["team"]["reachable"] = True
-    assert a._route(raw, single, None) == {"route": "review", "route_reason": "band: confidence 1.000 is below the 1.000 review line"}
+    line["reachable"] = True
+    assert a._route(raw, single, None, band_q=line) == {"route": "review", "route_reason": "band: " + raw["route_reason"]}
 
 
 # -----------------------------------------------------------------------------
@@ -850,3 +1314,111 @@ def test_a_record_past_the_limit_is_outbound():
     assert a._read_novelty() is None
     a._novelty = None
     assert a._read_novelty() is None
+
+
+# ------------------------------------------ the English encoder is the default again (0.6.0)
+def _vegaml_present(monkeypatch, present=True):
+    import importlib.util
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec",
+                        lambda name, *a: (object() if present else None) if name == "vegaml" else real(name, *a))
+
+
+def test_no_checkpoint_named_means_the_english_encoder(monkeypatch):
+    # vega was the default from 0.5.0 to 0.5.13; 0.6.0 went back to the encoder (see `wants_vega`).
+    import laya.agent as la
+
+    _vegaml_present(monkeypatch)
+    assert la.wants_vega((), {}) is False
+    assert la.wants_vega((), {"device": "cpu", "hooks": []}) is False
+    built = []
+    monkeypatch.setattr(la.Agent, "__init__", lambda self, *a, **k: built.append(k))
+    agent = laya.Agent(device="cpu")
+    assert type(agent) is laya.Agent and built == [{"device": "cpu"}]
+    assert type(laya.Agent.__new__(laya.Agent)) is laya.Agent             # the bare-object idiom still works
+
+
+def test_vega_is_one_argument_away(monkeypatch):
+    from laya.agent import wants_vega
+
+    _vegaml_present(monkeypatch)
+    assert wants_vega((), {"vegaml": True}) is True
+    assert wants_vega((), {"vegaml": "4b"}) is True                      # an explicit ask names a reader
+    assert wants_vega(("convaiinnovations/laya",), {}) is False          # a checkpoint named
+    assert wants_vega((), {"model_id_or_path": "multilingual"}) is False
+    assert wants_vega((), {"vegaml": False}) is False                    # said so
+    assert wants_vega((), {"vegaml": None}) is False
+    assert wants_vega((), {"backend": "onnx"}) is False                  # a classic-only option
+    assert type(laya.Agent.__new__(laya.Agent, vegaml=False)) is laya.Agent
+    built = []
+    monkeypatch.setattr(lv.VegaAgent, "__init__", lambda self, *a, **k: built.append(k))
+    assert isinstance(laya.Agent(vegaml=True, device="cpu"), lv.VegaAgent)
+    assert built == [{"vegaml": True, "device": "cpu"}]
+
+
+def test_the_default_needs_no_vegaml_and_says_nothing(monkeypatch):
+    # 0.5.x warned when vegaml was missing because the default fell back; the default needs none now.
+    import warnings
+
+    import laya.agent as la
+
+    _vegaml_present(monkeypatch, present=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert la.wants_vega((), {}) is False
+
+
+def test_load_forwards_every_hook_policy_to_vega(monkeypatch):
+    # `load()`'s vega branch forwarded `hooks` and the two callbacks but not the three policies,
+    # where the classic and ONNX branches below it forward all three. Measured on main, for
+    # `load(vegaml=True, hooks_raise=False, hooks_concurrent=False, hooks_timeout=2.5)`:
+    # `hooks_raise=True`, `hooks_timeout=None`, `_hooks_lock=None` -- a telemetry hook asked not
+    # to fail the request failed it, and a hook asked to run serialised ran concurrently.
+    # `hooks_concurrent` also had to start reaching the lock: `VegaAgent.__init__` swallowed it
+    # into `**ignored` and `predict` read the class default `None` inherited from `Agent`.
+    seen = {}
+    monkeypatch.setattr(lv.VegaAgent, "__init__",
+                        lambda self, *a, **k: seen.update(k))
+    laya.load(vegaml=True, hooks_raise=False, hooks_concurrent=False, hooks_timeout=2.5)
+    assert seen["hooks_raise"] is False
+    assert seen["hooks_concurrent"] is False
+    assert seen["hooks_timeout"] == 2.5
+
+
+def test_vega_agent_installs_the_hook_policies_it_is_given(monkeypatch):
+    import threading
+
+    stub = type("_Vegaml", (), {})()
+    stub.load = lambda *a, **k: type("_V", (), {"engine": type("_E", (), {"device": "cpu", "cfg": {}})(),
+                                                "heads": {}})()
+    monkeypatch.setitem(sys.modules, "vegaml", stub)
+    serial = lv.VegaAgent(vegaml=True, hooks_raise=False, hooks_concurrent=False, hooks_timeout=2.5)
+    assert serial.hooks_raise is False and serial.hooks_timeout == 2.5
+    assert serial.hooks_concurrent is False
+    assert isinstance(serial._hooks_lock, type(threading.RLock()))
+    concurrent = lv.VegaAgent(vegaml=True)
+    assert concurrent.hooks_raise is True and concurrent.hooks_timeout is None
+    assert concurrent.hooks_concurrent is True and concurrent._hooks_lock is None
+
+
+@pytest.mark.parametrize("option, value", [("compile_warmup", False), ("compile_cache", True),
+                                           ("compile_mode", "reduce-overhead")])
+def test_a_compile_option_keeps_load_on_the_classic_encoder(monkeypatch, option, value):
+    # `load()` decides the engine from its own arguments, and the three compile options are the
+    # `_CLASSIC_ONLY` ones whose default is not falsy. They were filtered by truthiness alone, so
+    # `load(compile_cache=True)` and `load(compile_warmup=False)` returned a VegaAgent -- which
+    # takes none of them -- while the same arguments to `laya.Agent(...)` selected the classic
+    # encoder. Measured before the fix: both came back as VegaAgent.
+    import laya.agent as la
+
+    _vegaml_present(monkeypatch)
+    monkeypatch.setattr(lv.VegaAgent, "__init__", lambda self, *a, **k: None)
+    built = []
+    monkeypatch.setattr(la, "Agent", lambda *a, **k: built.append(k) or "classic")
+    assert la.wants_vega((), {option: value}) is False, "Agent(...) already goes classic"
+    assert laya.load(**{option: value}) == "classic"
+    assert built[0][option] == value
+    # Since 0.6.0 the untouched defaults load the classic encoder too.
+    assert laya.load() == "classic"
+    assert laya.load(compile_mode="default") == "classic"
